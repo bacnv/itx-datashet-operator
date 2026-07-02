@@ -354,3 +354,28 @@ func TestForceDelete(t *testing.T) {
 		t.Fatal("force-deleted dataset still exists")
 	}
 }
+
+// T4: bucket/prefix/endpoint updates are rejected by the API server (CEL).
+func TestImmutableFieldsRejected(t *testing.T) {
+	ns := createNS(t)
+	createCreds(t, ns)
+	createDataset(t, ns, "frozen")
+
+	for field, mutate := range map[string]func(*v1alpha1.Dataset){
+		"bucket":   func(d *v1alpha1.Dataset) { d.Spec.Bucket = "other-bucket" },
+		"prefix":   func(d *v1alpha1.Dataset) { d.Spec.Prefix = "other/" },
+		"endpoint": func(d *v1alpha1.Dataset) { d.Spec.Endpoint = "https://other.example.com" },
+	} {
+		ds := getDS(t, ns, "frozen")
+		mutate(ds)
+		if err := k8sClient.Update(ctx, ds); err == nil {
+			t.Fatalf("update of immutable field %q was accepted", field)
+		}
+	}
+	// Mutable field still updates fine.
+	ds := getDS(t, ns, "frozen")
+	ds.Spec.Region = "eu-west-1"
+	if err := k8sClient.Update(ctx, ds); err != nil {
+		t.Fatalf("mutable region update rejected: %v", err)
+	}
+}
