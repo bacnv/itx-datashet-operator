@@ -1,0 +1,39 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: itxom-dataset-operator
+  namespace: {{ .Release.Namespace }}
+  labels: {app: itxom-dataset-operator}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: itxom-dataset-operator}
+  template:
+    metadata:
+      labels: {app: itxom-dataset-operator}
+    spec:
+      serviceAccountName: itxom-dataset-operator
+      {{- with .Values.global.dockerRegistrySecret }}
+      imagePullSecrets:
+        - name: {{ . }}
+      {{- end }}
+      {{- with .Values.global.affinity }}
+      affinity: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: manager
+          image: "{{ .Values.global.baseRepo }}/{{ (index .Values "dataset-operator-chart").datasetoperator.image }}:{{ (index .Values "dataset-operator-chart").datasetoperator.tag }}"
+          args: ["--leader-elect"]
+          ports:
+            - {containerPort: 8081, name: probes}
+          livenessProbe:
+            httpGet: {path: /healthz, port: probes}
+          readinessProbe:
+            httpGet: {path: /readyz, port: probes}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}

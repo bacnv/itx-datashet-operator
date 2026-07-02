@@ -1,0 +1,10 @@
+apiVersion: v2
+name: itxom-dataset-operator
+description: S3 Dataset operator (Datashim replacement) with yandex k8s-csi-s3
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+dependencies:
+  - name: csi-s3-chart
+    version: 0.42.1
+    condition: csi-s3-chart.enabled
