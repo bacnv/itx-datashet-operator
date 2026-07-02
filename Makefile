@@ -1,5 +1,5 @@
 CONTROLLER_GEN = go run sigs.k8s.io/controller-tools/cmd/controller-gen@v0.14.0
-SETUP_ENVTEST  = go run sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.17
+SETUP_ENVTEST  = go run sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.19
 ENVTEST_K8S_VERSION = 1.29.x
 
 .PHONY: build generate manifests test docker-build
