@@ -1,12 +1,14 @@
 package controller
 
 import (
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 
 	v1alpha1 "github.com/itxom/itxom-dataset-operator/api/v1alpha1"
 )
@@ -263,5 +265,92 @@ func TestUsedByTracking(t *testing.T) {
 	ds := getDS(t, ns, "used")
 	if ds.Status.UsedByCount != 2 || len(ds.Status.UsedBy) != 2 {
 		t.Fatalf("usedBy = %v (count %d), want 2 consumers", ds.Status.UsedBy, ds.Status.UsedByCount)
+	}
+}
+
+// T3: delete not-in-use Dataset → PV deleted, finalizer removed, CR gone.
+func TestDeleteNotInUse(t *testing.T) {
+	ns := createNS(t)
+	createCreds(t, ns)
+	createDataset(t, ns, "gone")
+	r := newReconciler()
+	reconcileOnce(t, r, ns, "gone")
+
+	if err := k8sClient.Delete(ctx, getDS(t, ns, "gone")); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	reconcileOnce(t, r, ns, "gone")
+
+	// CR disappears once finalizer is removed.
+	err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "gone"}, &v1alpha1.Dataset{})
+	if err == nil {
+		t.Fatal("dataset still exists after deletion reconcile")
+	}
+	// PV has deletionTimestamp (pv-protection finalizer keeps it Terminating in envtest).
+	pv := &corev1.PersistentVolume{}
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: ns + "-gone"}, pv); err == nil {
+		if pv.DeletionTimestamp == nil {
+			t.Fatal("PV not deleted")
+		}
+	}
+}
+
+// T3b: delete in-use Dataset → Terminating, Warning event, waits.
+func TestDeleteInUseWarns(t *testing.T) {
+	ns := createNS(t)
+	createCreds(t, ns)
+	createDataset(t, ns, "busy")
+	r := newReconciler()
+	reconcileOnce(t, r, ns, "busy")
+	bindPVC(t, ns, "busy")
+	makeRunningPod(t, ns, "worker", "busy")
+
+	if err := k8sClient.Delete(ctx, getDS(t, ns, "busy")); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	res := reconcileOnce(t, r, ns, "busy")
+	if res.RequeueAfter == 0 {
+		t.Fatal("expected requeue while in use")
+	}
+	ds := getDS(t, ns, "busy") // must still exist
+	if ds.Status.Phase != v1alpha1.PhaseTerminating {
+		t.Fatalf("phase = %q, want Terminating", ds.Status.Phase)
+	}
+	if ds.Status.Message == "" {
+		t.Fatal("message must name the blocking pods")
+	}
+	rec := r.Recorder.(*record.FakeRecorder)
+	select {
+	case ev := <-rec.Events:
+		if !strings.Contains(ev, "DatasetInUse") {
+			t.Fatalf("event = %q, want DatasetInUse warning", ev)
+		}
+	default:
+		t.Fatal("no event recorded")
+	}
+}
+
+// T3c: force-delete annotation bypasses the in-use wait.
+func TestForceDelete(t *testing.T) {
+	ns := createNS(t)
+	createCreds(t, ns)
+	createDataset(t, ns, "forced")
+	r := newReconciler()
+	reconcileOnce(t, r, ns, "forced")
+	bindPVC(t, ns, "forced")
+	makeRunningPod(t, ns, "clinger", "forced")
+
+	ds := getDS(t, ns, "forced")
+	ds.Annotations = map[string]string{ForceDeleteAnnotation: "true"}
+	if err := k8sClient.Update(ctx, ds); err != nil {
+		t.Fatalf("annotate: %v", err)
+	}
+	if err := k8sClient.Delete(ctx, getDS(t, ns, "forced")); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	reconcileOnce(t, r, ns, "forced")
+	err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "forced"}, &v1alpha1.Dataset{})
+	if err == nil {
+		t.Fatal("force-deleted dataset still exists")
 	}
 }
