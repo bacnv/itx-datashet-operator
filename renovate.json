@@ -1,0 +1,14 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Pinned upstream k8s-csi-s3 tag in Helm values",
+      "fileMatch": ["charts/itxom-dataset-operator/values\\.yaml"],
+      "matchStrings": ["tag: \"(?<currentValue>[0-9][0-9.]+)\"\\s+# pinned upstream tag"],
+      "depNameTemplate": "yandex-cloud/k8s-csi-s3",
+      "datasourceTemplate": "github-releases"
+    }
+  ]
+}
