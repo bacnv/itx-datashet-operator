@@ -11,7 +11,7 @@ generate:
 	$(CONTROLLER_GEN) object paths="./api/..."
 
 manifests:
-	$(CONTROLLER_GEN) crd rbac:roleName=itxom-dataset-operator paths="./..." \
+	$(CONTROLLER_GEN) crd rbac:roleName=itxom-dataset-operator paths="./api/..." \
 		output:crd:artifacts:config=config/crd/bases output:rbac:artifacts:config=config/rbac
 
 test:
