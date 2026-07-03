@@ -15,6 +15,8 @@ const (
 	ForceDeleteAnnotation = "itxom.com/force-delete"
 	LabelName             = "itxom.com/name"
 	LabelNamespace        = "itxom.com/namespace"
+	AnnotationDatasetUID  = "itxom.com/dataset-uid"
+	AnnotationPVNameInput = "itxom.com/pv-name-input"
 	usedByNameCap         = 20
 	csiDriverName         = "ru.yandex.s3.csi"
 )
