@@ -21,6 +21,11 @@ func TestValidateSpec(t *testing.T) {
 		{"endpoint not URL", func(d *Dataset) { d.Spec.Endpoint = "not a url" }, true},
 		{"endpoint bad scheme", func(d *Dataset) { d.Spec.Endpoint = "ftp://x.com" }, true},
 		{"bad storage quantity", func(d *Dataset) { d.Spec.Storage = "5Gigs" }, true},
+		{"safe geesefs options", func(d *Dataset) { d.Spec.MountOptions = []string{"--dir-mode", "0777", "--file-mode=0666"} }, false},
+		{"reject no systemd", func(d *Dataset) { d.Spec.MountOptions = []string{"--no-systemd"} }, true},
+		{"reject log file", func(d *Dataset) { d.Spec.MountOptions = []string{"--log-file", "/tmp/geesefs.log"} }, true},
+		{"reject cache equals", func(d *Dataset) { d.Spec.MountOptions = []string{"--cache=/host/path"} }, true},
+		{"reject shared config", func(d *Dataset) { d.Spec.MountOptions = []string{"--shared-config", "/host/config"} }, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
