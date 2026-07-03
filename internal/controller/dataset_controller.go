@@ -30,8 +30,8 @@ const (
 // +kubebuilder:rbac:groups=itxom.com,resources=datasets/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=itxom.com,resources=datasets/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=persistentvolumes,verbs=get;list;watch;create;delete
-// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
@@ -78,14 +78,22 @@ func (r *DatasetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			fmt.Sprintf("secret %q must contain accessKeyID and secretAccessKey", ds.Spec.CredentialsSecret))
 	}
 
-	if err := r.ensureDriverSecret(ctx, ds, creds); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	if failMsg, err := r.ensurePV(ctx, ds); err != nil {
+	if failMsg, err := r.ensureDriverSecret(ctx, ds, creds); err != nil {
 		return ctrl.Result{}, err
 	} else if failMsg != "" {
 		return ctrl.Result{}, r.setStatus(ctx, ds, v1alpha1.PhaseFailed, failMsg)
+	}
+
+	if res, failMsg, err := r.ensurePV(ctx, ds); err != nil {
+		return ctrl.Result{}, err
+	} else if failMsg != "" {
+		return ctrl.Result{}, r.setStatus(ctx, ds, v1alpha1.PhaseFailed, failMsg)
+	} else if res != nil {
+		if err := r.setStatus(ctx, ds, v1alpha1.PhasePending,
+			"waiting for previous PV to finish terminating"); err != nil {
+			return ctrl.Result{}, err
+		}
+		return *res, nil
 	}
 
 	res, failMsg, err := r.ensurePVC(ctx, ds)
@@ -106,31 +114,55 @@ func (r *DatasetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	return r.syncStatusFromPVC(ctx, ds)
 }
 
-func (r *DatasetReconciler) ensureDriverSecret(ctx context.Context, ds *v1alpha1.Dataset, creds *corev1.Secret) error {
+// ensureDriverSecret returns a non-empty failMsg when refusing to adopt a
+// foreign driver Secret (same name but dataset-uid mismatch/missing).
+// It performs a Get before any write so a foreign Secret is never mutated.
+func (r *DatasetReconciler) ensureDriverSecret(ctx context.Context, ds *v1alpha1.Dataset, creds *corev1.Secret) (string, error) {
 	desired := BuildDriverSecret(ds, creds)
-	existing := &corev1.Secret{ObjectMeta: desired.ObjectMeta}
-	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, existing, func() error {
-		existing.StringData = desired.StringData
-		existing.Labels = desired.Labels
-		return controllerutil.SetControllerReference(ds, existing, r.Scheme)
-	})
-	return err
-}
-
-// ensurePV returns a non-empty failMsg when refusing to adopt a foreign PV.
-func (r *DatasetReconciler) ensurePV(ctx context.Context, ds *v1alpha1.Dataset) (string, error) {
-	pv := &corev1.PersistentVolume{}
-	err := r.Get(ctx, types.NamespacedName{Name: PVName(ds)}, pv)
+	existing := &corev1.Secret{}
+	err := r.Get(ctx, types.NamespacedName{Namespace: ds.Namespace, Name: DriverSecretName(ds)}, existing)
 	if apierrors.IsNotFound(err) {
-		return "", r.Create(ctx, BuildPV(ds))
+		if err := controllerutil.SetControllerReference(ds, desired, r.Scheme); err != nil {
+			return "", err
+		}
+		return "", r.Create(ctx, desired)
 	}
 	if err != nil {
 		return "", err
 	}
-	if pv.Labels[LabelName] != ds.Name || pv.Labels[LabelNamespace] != ds.Namespace {
-		return fmt.Sprintf("refusing to adopt foreign PV %q", PVName(ds)), nil
+	if existing.Annotations[AnnotationDatasetUID] != string(ds.UID) {
+		return fmt.Sprintf("refusing to adopt foreign driver Secret %q", DriverSecretName(ds)), nil
 	}
-	return "", nil
+	// Owned: reflect current credentials and re-apply ownerRef/labels/annotations
+	// (recovers a partial write or a stale ownerRef after a restore).
+	existing.StringData = desired.StringData
+	existing.Labels = desired.Labels
+	existing.Annotations = desired.Annotations
+	if err := controllerutil.SetControllerReference(ds, existing, r.Scheme); err != nil {
+		return "", err
+	}
+	return "", r.Update(ctx, existing)
+}
+
+// ensurePV returns (requeueResult, failMsg, err):
+//   - requeueResult non-nil: previous PV still terminating, wait
+//   - failMsg non-empty: foreign PV, refuse
+func (r *DatasetReconciler) ensurePV(ctx context.Context, ds *v1alpha1.Dataset) (*ctrl.Result, string, error) {
+	pv := &corev1.PersistentVolume{}
+	err := r.Get(ctx, types.NamespacedName{Name: PVName(ds)}, pv)
+	if apierrors.IsNotFound(err) {
+		return nil, "", r.Create(ctx, BuildPV(ds))
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	if pv.DeletionTimestamp != nil {
+		return &ctrl.Result{RequeueAfter: requeueTerminating}, "", nil
+	}
+	if pv.Annotations[AnnotationDatasetUID] != string(ds.UID) {
+		return nil, fmt.Sprintf("refusing to adopt foreign PV %q", PVName(ds)), nil
+	}
+	return nil, "", nil
 }
 
 // ensurePVC returns (requeueResult, failMsg, err):
