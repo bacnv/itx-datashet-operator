@@ -30,7 +30,7 @@ func TestHappyPath(t *testing.T) {
 		t.Fatalf("driver secret endpoint = %q", sec.Data["endpoint"])
 	}
 	pv := &corev1.PersistentVolume{}
-	if err := k8sClient.Get(ctx, types.NamespacedName{Name: ns + "-train"}, pv); err != nil {
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: PVName(getDS(t, ns, "train"))}, pv); err != nil {
 		t.Fatalf("PV not created: %v", err)
 	}
 	pvc := &corev1.PersistentVolumeClaim{}
@@ -275,6 +275,7 @@ func TestDeleteNotInUse(t *testing.T) {
 	createDataset(t, ns, "gone")
 	r := newReconciler()
 	reconcileOnce(t, r, ns, "gone")
+	pvName := PVName(getDS(t, ns, "gone"))
 
 	if err := k8sClient.Delete(ctx, getDS(t, ns, "gone")); err != nil {
 		t.Fatalf("delete: %v", err)
@@ -288,7 +289,7 @@ func TestDeleteNotInUse(t *testing.T) {
 	}
 	// PV has deletionTimestamp (pv-protection finalizer keeps it Terminating in envtest).
 	pv := &corev1.PersistentVolume{}
-	if err := k8sClient.Get(ctx, types.NamespacedName{Name: ns + "-gone"}, pv); err == nil {
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: pvName}, pv); err == nil {
 		if pv.DeletionTimestamp == nil {
 			t.Fatal("PV not deleted")
 		}
@@ -377,5 +378,307 @@ func TestImmutableFieldsRejected(t *testing.T) {
 	ds.Spec.Region = "eu-west-1"
 	if err := k8sClient.Update(ctx, ds); err != nil {
 		t.Fatalf("mutable region update rejected: %v", err)
+	}
+}
+
+// Existing PV with same generated name but wrong/missing Dataset UID is foreign.
+func TestForeignPVUIDRefused(t *testing.T) {
+	ns := createNS(t)
+	createCreds(t, ns)
+	createDataset(t, ns, "pvforeign")
+	ds := getDS(t, ns, "pvforeign")
+	pv := BuildPV(ds)
+	pv.Annotations[AnnotationDatasetUID] = "someone-else"
+	if err := k8sClient.Create(ctx, pv); err != nil {
+		t.Fatalf("create foreign pv: %v", err)
+	}
+
+	r := newReconciler()
+	reconcileOnce(t, r, ns, "pvforeign")
+	got := getDS(t, ns, "pvforeign")
+	if got.Status.Phase != v1alpha1.PhaseFailed {
+		t.Fatalf("phase = %q, want Failed", got.Status.Phase)
+	}
+	if got.Status.Message == "" {
+		t.Fatal("foreign PV refusal must set status.message")
+	}
+}
+
+// Deletion must not delete a PV that does not carry the Dataset UID.
+func TestDeleteSkipsForeignPVUID(t *testing.T) {
+	ns := createNS(t)
+	createCreds(t, ns)
+	createDataset(t, ns, "skipforeign")
+	ds := getDS(t, ns, "skipforeign")
+	pv := BuildPV(ds)
+	pv.Annotations[AnnotationDatasetUID] = "someone-else"
+	if err := k8sClient.Create(ctx, pv); err != nil {
+		t.Fatalf("create foreign pv: %v", err)
+	}
+
+	r := newReconciler()
+	if err := k8sClient.Delete(ctx, ds); err != nil {
+		t.Fatalf("delete dataset: %v", err)
+	}
+	reconcileOnce(t, r, ns, "skipforeign")
+
+	left := &corev1.PersistentVolume{}
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: pv.Name}, left); err != nil {
+		t.Fatalf("foreign PV must remain: %v", err)
+	}
+	if left.DeletionTimestamp != nil {
+		t.Fatal("foreign PV must not be deleted")
+	}
+}
+
+// Deletion must not delete a PVC that does not carry this Dataset's UID.
+// This matters when a Dataset is Failed because a same-named PVC already
+// exists for another owner — deleting the Dataset must not remove that PVC.
+func TestDeleteSkipsForeignPVC(t *testing.T) {
+	ns := createNS(t)
+	createCreds(t, ns)
+	createDataset(t, ns, "foreignpvc")
+	ds := getDS(t, ns, "foreignpvc")
+	// Plant a PVC with the same name as the Dataset but a foreign UID.
+	pvc := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: ds.Name, Namespace: ns,
+			Annotations: map[string]string{AnnotationDatasetUID: "someone-else"},
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany},
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("5Gi")},
+			},
+		},
+	}
+	if err := k8sClient.Create(ctx, pvc); err != nil {
+		t.Fatalf("create foreign pvc: %v", err)
+	}
+
+	r := newReconciler()
+	if err := k8sClient.Delete(ctx, ds); err != nil {
+		t.Fatalf("delete dataset: %v", err)
+	}
+	// Drive deletion far enough to attempt the PVC step. The Dataset's own
+	// PVC (owned) was never created here, so only the foreign PVC exists.
+	// The reconciler must skip the foreign PVC (no delete) and STILL remove
+	// the finalizer, so the Dataset CR disappears — it must not be pinned
+	// forever by a foreign resource. Cap iterations so a broken (looping)
+	// reconciler fails the test instead of hanging it.
+	for i := 0; i < 10; i++ {
+		reconcileOnce(t, r, ns, "foreignpvc")
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "foreignpvc"}, &v1alpha1.Dataset{}); err != nil {
+			break // Dataset gone — finalizer removed
+		}
+	}
+
+	// 1) The foreign PVC must remain (not deleted).
+	left := &corev1.PersistentVolumeClaim{}
+	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: ds.Name}, left); err != nil {
+		t.Fatalf("foreign PVC must remain: %v", err)
+	}
+	if left.DeletionTimestamp != nil {
+		t.Fatal("foreign PVC must not be deleted")
+	}
+	// 2) The Dataset CR must be gone (finalizer removed despite foreign PVC).
+	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "foreignpvc"}, &v1alpha1.Dataset{}); err == nil {
+		t.Fatal("Dataset must be gone (finalizer removed) despite foreign PVC")
+	}
+}
+
+// Deletion must not delete a driver Secret that does not carry this
+// Dataset's UID (e.g. a same-named Secret owned by another controller).
+func TestDeleteSkipsForeignSecret(t *testing.T) {
+	ns := createNS(t)
+	createCreds(t, ns)
+	createDataset(t, ns, "foreignsec")
+	ds := getDS(t, ns, "foreignsec")
+	// Plant a driver-named Secret with a foreign UID annotation.
+	sec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: DriverSecretName(ds), Namespace: ns,
+			Annotations: map[string]string{AnnotationDatasetUID: "someone-else"},
+		},
+	}
+	if err := k8sClient.Create(ctx, sec); err != nil {
+		t.Fatalf("create foreign secret: %v", err)
+	}
+
+	r := newReconciler()
+	if err := k8sClient.Delete(ctx, ds); err != nil {
+		t.Fatalf("delete dataset: %v", err)
+	}
+	// The reconciler must skip the foreign Secret (no delete) and STILL remove
+	// the finalizer, so the Dataset CR disappears — it must not be pinned
+	// forever by a foreign resource. Cap iterations so a broken (looping)
+	// reconciler fails the test instead of hanging it.
+	for i := 0; i < 10; i++ {
+		reconcileOnce(t, r, ns, "foreignsec")
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "foreignsec"}, &v1alpha1.Dataset{}); err != nil {
+			break // Dataset gone — finalizer removed
+		}
+	}
+
+	// 1) The foreign Secret must remain (not deleted).
+	left := &corev1.Secret{}
+	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: DriverSecretName(ds)}, left); err != nil {
+		t.Fatalf("foreign secret must remain: %v", err)
+	}
+	if left.DeletionTimestamp != nil {
+		t.Fatal("foreign secret must not be deleted")
+	}
+	// 2) The Dataset CR must be gone (finalizer removed despite foreign Secret).
+	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "foreignsec"}, &v1alpha1.Dataset{}); err == nil {
+		t.Fatal("Dataset must be gone (finalizer removed) despite foreign Secret")
+	}
+}
+
+// Reconcile must NOT adopt or overwrite a same-named driver Secret whose
+// itxom.com/dataset-uid annotation does not match this Dataset. The old
+// ensureDriverSecret used CreateOrUpdate + SetControllerReference unconditionally,
+// so a foreign Secret (e.g. left by another owner, or pre-existing) would be
+// silently hijacked before the deletion path ever ran. The reconcile path
+// must Get first and refuse a foreign Secret by setting Phase=Failed, leaving
+// the foreign Secret's data, labels, annotations, and ownerRefs untouched.
+func TestForeignDriverSecretRefused(t *testing.T) {
+	ns := createNS(t)
+	createCreds(t, ns)
+	createDataset(t, ns, "foreigndrvsec")
+	ds := getDS(t, ns, "foreigndrvsec")
+
+	// Plant a driver-named Secret with a foreign UID annotation and sentinel
+	// data that the reconciler must NOT overwrite.
+	sec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: DriverSecretName(ds), Namespace: ns,
+			Annotations: map[string]string{AnnotationDatasetUID: "someone-else"},
+			Labels:      map[string]string{"foreign-owner": "yes"},
+		},
+		StringData: map[string]string{"accessKeyID": "FOREIGN-AK", "secretAccessKey": "FOREIGN-SK"},
+	}
+	if err := k8sClient.Create(ctx, sec); err != nil {
+		t.Fatalf("create foreign secret: %v", err)
+	}
+
+	r := newReconciler()
+	reconcileOnce(t, r, ns, "foreigndrvsec")
+
+	// 1) The Dataset must be Failed (foreign Secret refused, not adopted).
+	got := getDS(t, ns, "foreigndrvsec")
+	if got.Status.Phase != v1alpha1.PhaseFailed {
+		t.Fatalf("phase = %q, want Failed (foreign driver Secret must not be adopted)", got.Status.Phase)
+	}
+	if got.Status.Message == "" {
+		t.Fatal("foreign driver Secret refusal must set status.message")
+	}
+
+	// 2) The foreign Secret must be untouched: data, label, and foreign UID
+	//    annotation all preserved — no overwrite, no ownerRef added.
+	left := &corev1.Secret{}
+	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: DriverSecretName(ds)}, left); err != nil {
+		t.Fatalf("foreign secret must remain: %v", err)
+	}
+	if left.Annotations[AnnotationDatasetUID] != "someone-else" {
+		t.Fatalf("foreign secret dataset-uid = %q, want %q (must not be overwritten)", left.Annotations[AnnotationDatasetUID], "someone-else")
+	}
+	if left.Labels["foreign-owner"] != "yes" {
+		t.Fatalf("foreign secret label lost: %v", left.Labels)
+	}
+	if string(left.Data["accessKeyID"]) != "FOREIGN-AK" || string(left.Data["secretAccessKey"]) != "FOREIGN-SK" {
+		t.Fatalf("foreign secret data overwritten: ak=%q sk=%q", left.Data["accessKeyID"], left.Data["secretAccessKey"])
+	}
+	for _, or := range left.OwnerReferences {
+		if or.UID == ds.UID {
+			t.Fatalf("foreign secret must not gain an ownerRef to this Dataset: %v", left.OwnerReferences)
+		}
+	}
+}
+
+// Deletion must drain PVC then PV (both gone) before removing the
+// finalizer. This exercises the REAL protection-finalizer path: envtest
+// keeps PVCs and PVs Terminating while their kubernetes.io/pv-protection
+// and pvc-protection finalizers are set, exactly like a real cluster.
+// The test does NOT strip any protection finalizers — it drives the
+// reconciler through the same deadlock-prone sequence a user hits.
+func TestDeleteWaitsForPVCAndPVGoneThenRecreate(t *testing.T) {
+	ns := createNS(t)
+	createCreds(t, ns)
+	createDataset(t, ns, "recreate")
+	r := newReconciler()
+	reconcileOnce(t, r, ns, "recreate")
+	bindPVC(t, ns, "recreate")
+	reconcileOnce(t, r, ns, "recreate")
+	ds := getDS(t, ns, "recreate")
+	pvName := PVName(ds)
+
+	// Delete the Dataset. PVC and PV still exist and carry protection
+	// finalizers, so they stay Terminating — the Dataset CR must NOT be
+	// gone yet.
+	if err := k8sClient.Delete(ctx, ds); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+
+	// Reconcile repeatedly while PVC/PV are Terminating. The Dataset must
+	// stay (finalizer not removed) and report Terminating. Cap iterations
+	// so a broken reconciler cannot hang the test.
+	for i := 0; i < 5; i++ {
+		reconcileOnce(t, r, ns, "recreate")
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "recreate"}, &v1alpha1.Dataset{}); err != nil {
+			t.Fatalf("Dataset removed before PVC+PV gone (iteration %d): %v", i, err)
+		}
+		// Confirm the reconciler is actually issuing deletes (PVC and PV
+		// are Terminating), not silently no-oping.
+		pvc := &corev1.PersistentVolumeClaim{}
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "recreate"}, pvc); err == nil && pvc.DeletionTimestamp == nil {
+			t.Fatalf("PVC not deleted by reconciler (iteration %d)", i)
+		}
+		pv := &corev1.PersistentVolume{}
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: pvName}, pv); err == nil && pv.DeletionTimestamp == nil {
+			t.Fatalf("PV not deleted by reconciler (iteration %d)", i)
+		}
+	}
+
+	// Now simulate the protection finalizers clearing (a real cluster does
+	// this once no kubelet/controller references the PVC/PV): strip them and
+	// let envtest garbage-collect. This is the ONLY finalizer manipulation
+	// in the test, and it models external cluster behavior, not the operator.
+	pvc := &corev1.PersistentVolumeClaim{}
+	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "recreate"}, pvc); err != nil {
+		t.Fatalf("get pvc: %v", err)
+	}
+	pvc.Finalizers = nil
+	if err := k8sClient.Update(ctx, pvc); err != nil {
+		t.Fatalf("clear pvc protection: %v", err)
+	}
+	pv := &corev1.PersistentVolume{}
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: pvName}, pv); err != nil {
+		t.Fatalf("get pv: %v", err)
+	}
+	pv.Finalizers = nil
+	if err := k8sClient.Update(ctx, pv); err != nil {
+		t.Fatalf("clear pv protection: %v", err)
+	}
+
+	// Reconcile until the Dataset is gone (finalizer removed once both PVC
+	// and PV are NotFound). Cap iterations.
+	for i := 0; i < 10; i++ {
+		reconcileOnce(t, r, ns, "recreate")
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "recreate"}, &v1alpha1.Dataset{}); err != nil {
+			break // Dataset gone — success
+		}
+	}
+	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "recreate"}, &v1alpha1.Dataset{}); err == nil {
+		t.Fatal("Dataset must be gone once PVC+PV are gone")
+	}
+
+	// Recreate same name: must converge to Ready, never foreign-refused,
+	// because the old PV is now NotFound.
+	createDataset(t, ns, "recreate")
+	reconcileOnce(t, r, ns, "recreate")
+	bindPVC(t, ns, "recreate")
+	reconcileOnce(t, r, ns, "recreate")
+	if got := getDS(t, ns, "recreate"); got.Status.Phase != v1alpha1.PhaseReady {
+		t.Fatalf("recreated Dataset phase = %q (%s), want Ready", got.Status.Phase, got.Status.Message)
 	}
 }
