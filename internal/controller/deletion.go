@@ -32,6 +32,7 @@ func (r *DatasetReconciler) reconcileDelete(ctx context.Context, ds *v1alpha1.Da
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	key := ds.Namespace + "/" + ds.Name
 	if len(pods) > 0 && !forced {
 		shown := pods
 		if len(shown) > usedByNameCap {
@@ -40,12 +41,33 @@ func (r *DatasetReconciler) reconcileDelete(ctx context.Context, ds *v1alpha1.Da
 		msg := fmt.Sprintf(
 			"in use by %d running pods: %v — waiting; add annotation %s=true to override",
 			len(pods), shown, ForceDeleteAnnotation)
-		r.Recorder.Event(ds, corev1.EventTypeWarning, "DatasetInUse", msg)
+
+		var shouldEmit bool
+		r.mu.Lock()
+		if r.lastInUseMessage == nil {
+			r.lastInUseMessage = make(map[string]string)
+		}
+		if r.lastInUseMessage[key] != msg {
+			r.lastInUseMessage[key] = msg
+			shouldEmit = true
+		}
+		r.mu.Unlock()
+
+		if shouldEmit {
+			r.Recorder.Event(ds, corev1.EventTypeWarning, "DatasetInUse", msg)
+		}
+
 		if err := r.setStatus(ctx, ds, v1alpha1.PhaseTerminating, msg); err != nil {
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{RequeueAfter: requeueInUse}, nil
 	}
+
+	r.mu.Lock()
+	if r.lastInUseMessage != nil {
+		delete(r.lastInUseMessage, key)
+	}
+	r.mu.Unlock()
 
 	// Fetch PVC and PV to check ownership and delete them.
 	pvc := &corev1.PersistentVolumeClaim{}
@@ -136,7 +158,15 @@ func (r *DatasetReconciler) reconcileDelete(ctx context.Context, ds *v1alpha1.Da
 	// If force-delete is enabled, bypass all wait conditions and remove the finalizer immediately.
 	if forced {
 		controllerutil.RemoveFinalizer(ds, Finalizer)
-		return ctrl.Result{}, r.Update(ctx, ds)
+		if err := r.Update(ctx, ds); err != nil {
+			return ctrl.Result{}, err
+		}
+		r.mu.Lock()
+		if r.lastInUseMessage != nil {
+			delete(r.lastInUseMessage, key)
+		}
+		r.mu.Unlock()
+		return ctrl.Result{}, nil
 	}
 
 	// Wait for PVC to be gone (if owned and exists)
@@ -170,5 +200,13 @@ func (r *DatasetReconciler) reconcileDelete(ctx context.Context, ds *v1alpha1.Da
 	//    finalizer so the Dataset CR disappears. Foreign resources remain
 	//    untouched for their real owner.
 	controllerutil.RemoveFinalizer(ds, Finalizer)
-	return ctrl.Result{}, r.Update(ctx, ds)
+	if err := r.Update(ctx, ds); err != nil {
+		return ctrl.Result{}, err
+	}
+	r.mu.Lock()
+	if r.lastInUseMessage != nil {
+		delete(r.lastInUseMessage, key)
+	}
+	r.mu.Unlock()
+	return ctrl.Result{}, nil
 }
