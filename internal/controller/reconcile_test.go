@@ -714,3 +714,139 @@ func TestDeleteWaitsForPVCAndPVGoneThenRecreate(t *testing.T) {
 		t.Fatalf("recreated Dataset phase = %q (%s), want Ready", got.Status.Phase, got.Status.Message)
 	}
 }
+
+// T5d: credential rotation — updating the user credentials Secret rewrites the
+// driver Secret without recreating the PV.
+func TestCredentialRotation(t *testing.T) {
+	ns := createNS(t)
+	createCreds(t, ns)
+	createDataset(t, ns, "rotate")
+	r := newReconciler()
+	reconcileOnce(t, r, ns, "rotate")
+	bindPVC(t, ns, "rotate")
+	reconcileOnce(t, r, ns, "rotate")
+
+	ds := getDS(t, ns, "rotate")
+	pvName := PVName(ds)
+	pvBefore := &corev1.PersistentVolume{}
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: pvName}, pvBefore); err != nil {
+		t.Fatalf("get pv: %v", err)
+	}
+
+	creds := &corev1.Secret{}
+	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "s3-creds"}, creds); err != nil {
+		t.Fatalf("get creds: %v", err)
+	}
+	creds.Data["accessKeyID"] = []byte("NEW-AK")
+	creds.Data["secretAccessKey"] = []byte("NEW-SK")
+	if err := k8sClient.Update(ctx, creds); err != nil {
+		t.Fatalf("update creds: %v", err)
+	}
+
+	reconcileOnce(t, r, ns, "rotate")
+
+	driver := &corev1.Secret{}
+	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "rotate-csi"}, driver); err != nil {
+		t.Fatalf("get driver secret: %v", err)
+	}
+	if string(driver.Data["accessKeyID"]) != "NEW-AK" {
+		t.Fatalf("driver accessKeyID = %q, want NEW-AK", driver.Data["accessKeyID"])
+	}
+	if string(driver.Data["secretAccessKey"]) != "NEW-SK" {
+		t.Fatalf("driver secretAccessKey = %q, want NEW-SK", driver.Data["secretAccessKey"])
+	}
+
+	pvAfter := &corev1.PersistentVolume{}
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: pvName}, pvAfter); err != nil {
+		t.Fatalf("get pv after: %v", err)
+	}
+	if pvAfter.UID != pvBefore.UID {
+		t.Fatalf("PV recreated: UID %s -> %s", pvBefore.UID, pvAfter.UID)
+	}
+}
+
+// T6a: when a Dataset is Ready and in-use by running pods, repeated reconcile
+// iterations must NOT spam status updates. Over 5 reconciles, status must not
+// change more than once (the initial Ready write).
+func TestReadyInUseDoesNotSpamStatusUpdates(t *testing.T) {
+	ns := createNS(t)
+	createCreds(t, ns)
+	createDataset(t, ns, "nospam")
+	r := newReconciler()
+	reconcileOnce(t, r, ns, "nospam")
+	bindPVC(t, ns, "nospam")
+	makeRunningPod(t, ns, "consumer", "nospam")
+	reconcileOnce(t, r, ns, "nospam") // Ready, 1 pod
+
+	ds := getDS(t, ns, "nospam")
+	rvBefore := ds.ResourceVersion
+	luBefore := ds.Status.LastUpdated
+
+	// 5 more reconciles while nothing changes.
+	for i := 0; i < 5; i++ {
+		reconcileOnce(t, r, ns, "nospam")
+	}
+
+	ds = getDS(t, ns, "nospam")
+	if ds.ResourceVersion != rvBefore {
+		t.Fatalf("ResourceVersion spammed: %s -> %s after 5 reconciles", rvBefore, ds.ResourceVersion)
+	}
+	if ds.Status.LastUpdated.Time != luBefore.Time {
+		t.Fatalf("LastUpdated spammed: %v -> %v after 5 reconciles", luBefore.Time, ds.Status.LastUpdated.Time)
+	}
+
+	// No events must be emitted in the normal Ready path.
+	rec := r.Recorder.(*record.FakeRecorder)
+	eventCount := 0
+	for {
+		select {
+		case <-rec.Events:
+			eventCount++
+		default:
+			goto done
+		}
+	}
+done:
+	if eventCount > 0 {
+		t.Fatalf("got %d events in normal Ready path, want 0", eventCount)
+	}
+}
+
+// T6b: deleting an in-use Dataset must emit the DatasetInUse warning at most
+// once, not on every requeue iteration.
+func TestDeleteInUseDoesNotSpamEvents(t *testing.T) {
+	ns := createNS(t)
+	createCreds(t, ns)
+	createDataset(t, ns, "delspam")
+	r := newReconciler()
+	reconcileOnce(t, r, ns, "delspam")
+	bindPVC(t, ns, "delspam")
+	makeRunningPod(t, ns, "worker", "delspam")
+	reconcileOnce(t, r, ns, "delspam")
+
+	if err := k8sClient.Delete(ctx, getDS(t, ns, "delspam")); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+
+	// 5 deletion reconciles while the pod is still running.
+	for i := 0; i < 5; i++ {
+		reconcileOnce(t, r, ns, "delspam")
+	}
+
+	rec := r.Recorder.(*record.FakeRecorder)
+	eventCount := 0
+	for {
+		select {
+		case ev := <-rec.Events:
+			if strings.Contains(ev, "DatasetInUse") {
+				eventCount++
+			}
+		default:
+			goto done
+		}
+	}
+done:
+	if eventCount > 1 {
+		t.Fatalf("DatasetInUse events = %d over 5 reconciles, want <= 1", eventCount)
+	}
+}
