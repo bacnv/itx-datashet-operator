@@ -133,6 +133,7 @@ func TestSecretMissingKeysFailed(t *testing.T) {
 }
 
 // T5b: PVC name already taken by another owner (e.g. Datashim) → Failed, untouched.
+// Verified under Task 6 of the rev 10 plan.
 func TestForeignPVCRefused(t *testing.T) {
 	ns := createNS(t)
 	createCreds(t, ns)
@@ -171,6 +172,7 @@ func TestForeignPVCRefused(t *testing.T) {
 // finalizer, and no kube-controller-manager removes it, so a deleted PVC
 // stays Terminating until we strip the finalizer manually — exactly the
 // window we need to test.
+// Verified under Task 6 of the rev 10 plan.
 func TestRecreateSameNameWaitsForTerminatingPVC(t *testing.T) {
 	ns := createNS(t)
 	createCreds(t, ns)
