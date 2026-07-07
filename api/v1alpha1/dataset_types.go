@@ -19,11 +19,13 @@ type DatasetSpec struct {
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="endpoint is immutable"
 	Endpoint string `json:"endpoint"`
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="credentialsSecret is immutable"
 	CredentialsSecret string `json:"credentialsSecret"`
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="prefix is immutable"
 	Prefix string `json:"prefix,omitempty"`
 	// +optional
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="region is immutable"
 	Region string `json:"region,omitempty"`
 	// +optional
 	// +kubebuilder:default=ReadOnlyMany
