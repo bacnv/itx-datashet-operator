@@ -11,9 +11,11 @@ ACCESS_MODE=${3:-ReadOnlyMany}   # check the original dataset — Datashim datas
 kubectl get datasets.datashim.io -n "$NS" "$NAME" -o yaml > "/tmp/datashim-$NS-$NAME.yaml"
 
 kubectl delete datasets.datashim.io -n "$NS" "$NAME"
+kubectl wait --for=delete datasets.datashim.io -n "$NS" "$NAME" --timeout=120s
 kubectl wait --for=delete pvc -n "$NS" "$NAME" --timeout=120s
 
-# Datashim schema → itxom schema (hyphenated keys must be quoted in yq)
+# Datashim schema → itxom schema (hyphenated keys must be quoted in yq).
+# Use yq -r so generated YAML is plain strings, not quoted YAML scalars nested inside YAML.
 cat <<EOF | kubectl apply -f -
 apiVersion: itxom.com/v1alpha1
 kind: Dataset
@@ -21,11 +23,11 @@ metadata:
   name: $NAME
   namespace: $NS
 spec:
-  bucket: $(yq '.spec.local.bucket' "/tmp/datashim-$NS-$NAME.yaml")
-  prefix: $(yq '.spec.local.prefix // ""' "/tmp/datashim-$NS-$NAME.yaml")
-  endpoint: $(yq '.spec.local.endpoint' "/tmp/datashim-$NS-$NAME.yaml")
-  region: $(yq '.spec.local.region // ""' "/tmp/datashim-$NS-$NAME.yaml")
-  credentialsSecret: $(yq '.spec.local["secret-name"]' "/tmp/datashim-$NS-$NAME.yaml")
+  bucket: $(yq -r '.spec.local.bucket' "/tmp/datashim-$NS-$NAME.yaml")
+  prefix: $(yq -r '.spec.local.prefix // ""' "/tmp/datashim-$NS-$NAME.yaml")
+  endpoint: $(yq -r '.spec.local.endpoint' "/tmp/datashim-$NS-$NAME.yaml")
+  region: $(yq -r '.spec.local.region // ""' "/tmp/datashim-$NS-$NAME.yaml")
+  credentialsSecret: $(yq -r '.spec.local["secret-name"]' "/tmp/datashim-$NS-$NAME.yaml")
   accessMode: $ACCESS_MODE
   storageClassName: k8s-csi-s3
 EOF
