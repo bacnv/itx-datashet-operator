@@ -167,6 +167,103 @@ func TestForeignPVCRefused(t *testing.T) {
 	}
 }
 
+// A PVC carrying this Dataset's itxom.com/dataset-uid annotation but a
+// missing/stale ownerRef must be recovered (ownerRef + labels re-applied),
+// not refused — design §6.1 ownership is by annotation, not ownerRef.
+func TestPVCMatchingAnnotationMissingOwnerRefRecovered(t *testing.T) {
+	ns := createNS(t)
+	createCreds(t, ns)
+	createDataset(t, ns, "recover")
+	ds := getDS(t, ns, "recover")
+	// Plant the PVC with the right annotation but no ownerRef.
+	pvc := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "recover", Namespace: ns,
+			Annotations: map[string]string{AnnotationDatasetUID: string(ds.UID)},
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany},
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("5Gi")},
+			},
+		},
+	}
+	if err := k8sClient.Create(ctx, pvc); err != nil {
+		t.Fatalf("create pvc: %v", err)
+	}
+
+	r := newReconciler()
+	reconcileOnce(t, r, ns, "recover")
+
+	// Dataset must NOT be Failed (matching annotation = owned, recovered).
+	got := getDS(t, ns, "recover")
+	if got.Status.Phase == v1alpha1.PhaseFailed {
+		t.Fatalf("phase = Failed (%s); matching-annotation PVC must be recovered, not refused", got.Status.Message)
+	}
+	// ownerRef to this Dataset must now be present.
+	left := &corev1.PersistentVolumeClaim{}
+	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "recover"}, left); err != nil {
+		t.Fatalf("get pvc: %v", err)
+	}
+	owned := false
+	for _, or := range left.OwnerReferences {
+		if or.UID == ds.UID {
+			owned = true
+		}
+	}
+	if !owned {
+		t.Fatalf("PVC with matching annotation must gain an ownerRef to this Dataset: %v", left.OwnerReferences)
+	}
+}
+
+// A PVC with an ownerRef to this Dataset but a mismatched/missing
+// itxom.com/dataset-uid annotation must be refused (foreign), not adopted —
+// the annotation is the source of truth, not the ownerRef.
+func TestPVCOwnerRefButMismatchedAnnotationRefused(t *testing.T) {
+	ns := createNS(t)
+	createCreds(t, ns)
+	createDataset(t, ns, "mismatch")
+	ds := getDS(t, ns, "mismatch")
+	// Plant a PVC with an ownerRef to this Dataset but a foreign annotation.
+	pvc := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "mismatch", Namespace: ns,
+			Annotations: map[string]string{AnnotationDatasetUID: "someone-else"},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: v1alpha1.GroupVersion.String(), Kind: "Dataset",
+				Name: ds.Name, UID: ds.UID,
+			}},
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany},
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("5Gi")},
+			},
+		},
+	}
+	if err := k8sClient.Create(ctx, pvc); err != nil {
+		t.Fatalf("create pvc: %v", err)
+	}
+
+	r := newReconciler()
+	reconcileOnce(t, r, ns, "mismatch")
+
+	// Dataset must be Failed — annotation mismatch means foreign, regardless
+	// of the ownerRef pointing at this Dataset.
+	got := getDS(t, ns, "mismatch")
+	if got.Status.Phase != v1alpha1.PhaseFailed {
+		t.Fatalf("phase = %q, want Failed (ownerRef without matching annotation is foreign)", got.Status.Phase)
+	}
+	// The foreign annotation must be preserved (not overwritten).
+	left := &corev1.PersistentVolumeClaim{}
+	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "mismatch"}, left); err != nil {
+		t.Fatalf("get pvc: %v", err)
+	}
+	if left.Annotations[AnnotationDatasetUID] != "someone-else" {
+		t.Fatalf("foreign annotation overwritten: %q", left.Annotations[AnnotationDatasetUID])
+	}
+}
+
 // T4b: same-name recreate — old PVC Terminating → Pending wait, then converge.
 // envtest's StorageObjectInUseProtection admission adds the pvc-protection
 // finalizer, and no kube-controller-manager removes it, so a deleted PVC
@@ -181,29 +278,64 @@ func TestRecreateSameNameWaitsForTerminatingPVC(t *testing.T) {
 	reconcileOnce(t, r, ns, "re")
 	pvName := PVName(getDS(t, ns, "re"))
 
-	// Delete the Dataset; deletion reconcile deletes PVC/PV/Secret.
+	// Delete the Dataset and drive the full ordered drain (design §6.5) to
+	// completion: PVC gone → PV gone → driver Secret gone → finalizer removed.
+	// This leaves the namespace clean so the recreate path sees no foreign
+	// children. We then plant a TERMINATING PVC (the same-name recreate
+	// window) by creating it and deleting it with its protection finalizer
+	// intact, which is the exact scenario the recreate path must wait out.
 	ds := getDS(t, ns, "re")
 	if err := k8sClient.Delete(ctx, ds); err != nil {
 		t.Fatalf("delete ds: %v", err)
 	}
-	reconcileOnce(t, r, ns, "re")
-
-	// Strip the Dataset finalizer so the CR disappears.
-	leftover := &v1alpha1.Dataset{}
-	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "re"}, leftover); err == nil {
-		leftover.Finalizers = nil
-		_ = k8sClient.Update(ctx, leftover)
+	// Drain PVC: clear protection finalizer so envtest GCs it.
+	pvc := &corev1.PersistentVolumeClaim{}
+	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "re"}, pvc); err != nil {
+		t.Fatalf("get pvc: %v", err)
+	}
+	pvc.Finalizers = nil
+	if err := k8sClient.Update(ctx, pvc); err != nil {
+		t.Fatalf("clear pvc protection: %v", err)
+	}
+	// Reconcile until the PVC is gone, then clear the PV protection finalizer
+	// so the drain advances to PV gone → Secret gone → Dataset gone.
+	for i := 0; i < 10; i++ {
+		reconcileOnce(t, r, ns, "re")
+		pv := &corev1.PersistentVolume{}
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: pvName}, pv); err == nil && pv.DeletionTimestamp != nil {
+			// PVC is gone and PV is being deleted — clear its protection finalizer.
+			pv.Finalizers = nil
+			_ = k8sClient.Update(ctx, pv)
+		}
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "re"}, &v1alpha1.Dataset{}); err != nil {
+			break
+		}
+	}
+	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "re"}, &v1alpha1.Dataset{}); err == nil {
+		t.Fatal("old Dataset must be gone after drain")
 	}
 
-	// We want to test that recreating a same-name Dataset waits for the terminating PVC.
-	// So we keep the PVC terminating, but we clear the PV protection finalizer so the PV
-	// doesn't block/requeue the reconciler before it reaches the PVC check.
-	pv := &corev1.PersistentVolume{}
-	if err := k8sClient.Get(ctx, types.NamespacedName{Name: pvName}, pv); err == nil {
-		pv.Finalizers = nil
-		if err := k8sClient.Update(ctx, pv); err != nil {
-			t.Fatalf("clear pv protection: %v", err)
-		}
+	// Plant a terminating PVC with the same name to simulate the recreate
+	// window: an old PVC still draining when a new Dataset arrives. We do
+	// NOT carry the old Dataset's UID (it is gone), so the recreate path must
+	// wait for this PVC to terminate rather than adopt or refuse it.
+	plant := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "re", Namespace: ns,
+			Finalizers: []string{"kubernetes.io/pvc-protection"},
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany},
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("5Gi")},
+			},
+		},
+	}
+	if err := k8sClient.Create(ctx, plant); err != nil {
+		t.Fatalf("plant terminating pvc: %v", err)
+	}
+	if err := k8sClient.Delete(ctx, plant); err != nil {
+		t.Fatalf("delete planted pvc: %v", err)
 	}
 
 	createDataset(t, ns, "re")
@@ -289,35 +421,46 @@ func TestDeleteNotInUse(t *testing.T) {
 	if err := k8sClient.Delete(ctx, getDS(t, ns, "gone")); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
+	// Ordered drain (design §6.5): first deletion reconcile deletes ONLY the
+	// PVC; the PV must not be touched until the PVC is gone.
 	reconcileOnce(t, r, ns, "gone")
 
-	// PVC and PV must have deletionTimestamp (kept Terminating by finalizers in envtest).
 	pvc := &corev1.PersistentVolumeClaim{}
 	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "gone"}, pvc); err != nil {
 		t.Fatalf("get pvc: %v", err)
 	}
 	if pvc.DeletionTimestamp == nil {
-		t.Fatal("PVC not deleted")
+		t.Fatal("PVC not deleted on first drain step")
 	}
 	pv := &corev1.PersistentVolume{}
 	if err := k8sClient.Get(ctx, types.NamespacedName{Name: pvName}, pv); err != nil {
 		t.Fatalf("get pv: %v", err)
 	}
-	if pv.DeletionTimestamp == nil {
-		t.Fatal("PV not deleted")
+	if pv.DeletionTimestamp != nil {
+		t.Fatal("PV must not be deleted before PVC is gone (ordered drain)")
 	}
 
-	// Now clear the protection finalizers to let envtest garbage-collect them.
+	// Clear PVC protection finalizer → envtest GCs it → next reconcile sees
+	// PVC NotFound and advances to the PV step.
 	pvc.Finalizers = nil
 	if err := k8sClient.Update(ctx, pvc); err != nil {
 		t.Fatalf("clear pvc protection finalizer: %v", err)
 	}
+	reconcileOnce(t, r, ns, "gone")
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: pvName}, pv); err != nil {
+		t.Fatalf("get pv: %v", err)
+	}
+	if pv.DeletionTimestamp == nil {
+		t.Fatal("PV not deleted once PVC is gone")
+	}
+
+	// Clear PV protection finalizer → envtest GCs it → reconciler deletes the
+	// driver Secret (no protection finalizer → gone immediately) and removes
+	// the Dataset finalizer.
 	pv.Finalizers = nil
 	if err := k8sClient.Update(ctx, pv); err != nil {
 		t.Fatalf("clear pv protection finalizer: %v", err)
 	}
-
-	// Reconcile until the Dataset is gone (finalizer removed).
 	for i := 0; i < 10; i++ {
 		reconcileOnce(t, r, ns, "gone")
 		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "gone"}, &v1alpha1.Dataset{}); err != nil {
@@ -674,49 +817,60 @@ func TestDeleteWaitsForPVCAndPVGoneThenRecreate(t *testing.T) {
 		t.Fatalf("delete: %v", err)
 	}
 
-	// Reconcile repeatedly while PVC/PV are Terminating. The Dataset must
-	// stay (finalizer not removed) and report Terminating. Cap iterations
-	// so a broken reconciler cannot hang the test.
-	for i := 0; i < 5; i++ {
-		reconcileOnce(t, r, ns, "recreate")
-		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "recreate"}, &v1alpha1.Dataset{}); err != nil {
-			t.Fatalf("Dataset removed before PVC+PV gone (iteration %d): %v", i, err)
-		}
-		// Confirm the reconciler is actually issuing deletes (PVC and PV
-		// are Terminating), not silently no-oping.
-		pvc := &corev1.PersistentVolumeClaim{}
-		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "recreate"}, pvc); err == nil && pvc.DeletionTimestamp == nil {
-			t.Fatalf("PVC not deleted by reconciler (iteration %d)", i)
-		}
-		pv := &corev1.PersistentVolume{}
-		if err := k8sClient.Get(ctx, types.NamespacedName{Name: pvName}, pv); err == nil && pv.DeletionTimestamp == nil {
-			t.Fatalf("PV not deleted by reconciler (iteration %d)", i)
-		}
+	// First drain step: only the PVC is deleted; PV must NOT be touched yet
+	// (ordered drain, design §6.5).
+	reconcileOnce(t, r, ns, "recreate")
+	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "recreate"}, &v1alpha1.Dataset{}); err != nil {
+		t.Fatalf("Dataset removed before PVC+PV gone: %v", err)
 	}
-
-	// Now simulate the protection finalizers clearing (a real cluster does
-	// this once no kubelet/controller references the PVC/PV): strip them and
-	// let envtest garbage-collect. This is the ONLY finalizer manipulation
-	// in the test, and it models external cluster behavior, not the operator.
 	pvc := &corev1.PersistentVolumeClaim{}
 	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "recreate"}, pvc); err != nil {
 		t.Fatalf("get pvc: %v", err)
 	}
-	pvc.Finalizers = nil
-	if err := k8sClient.Update(ctx, pvc); err != nil {
-		t.Fatalf("clear pvc protection: %v", err)
+	if pvc.DeletionTimestamp == nil {
+		t.Fatal("PVC not deleted on first drain step")
 	}
 	pv := &corev1.PersistentVolume{}
 	if err := k8sClient.Get(ctx, types.NamespacedName{Name: pvName}, pv); err != nil {
 		t.Fatalf("get pv: %v", err)
 	}
+	if pv.DeletionTimestamp != nil {
+		t.Fatal("PV must not be deleted before PVC is gone (ordered drain)")
+	}
+
+	// Reconcile again while PVC is still Terminating (protection finalizer
+	// intact): Dataset must stay, PV must still NOT be deleted.
+	reconcileOnce(t, r, ns, "recreate")
+	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "recreate"}, &v1alpha1.Dataset{}); err != nil {
+		t.Fatalf("Dataset removed before PVC gone: %v", err)
+	}
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: pvName}, pv); err != nil {
+		t.Fatalf("get pv: %v", err)
+	}
+	if pv.DeletionTimestamp != nil {
+		t.Fatal("PV must not be deleted while PVC still Terminating (ordered drain)")
+	}
+
+	// Clear PVC protection finalizer → envtest GCs it → next reconcile
+	// advances to the PV step.
+	pvc.Finalizers = nil
+	if err := k8sClient.Update(ctx, pvc); err != nil {
+		t.Fatalf("clear pvc protection: %v", err)
+	}
+	reconcileOnce(t, r, ns, "recreate")
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: pvName}, pv); err != nil {
+		t.Fatalf("get pv: %v", err)
+	}
+	if pv.DeletionTimestamp == nil {
+		t.Fatal("PV not deleted once PVC is gone")
+	}
+
+	// Clear PV protection finalizer → envtest GCs it → reconciler deletes the
+	// driver Secret and removes the Dataset finalizer.
 	pv.Finalizers = nil
 	if err := k8sClient.Update(ctx, pv); err != nil {
 		t.Fatalf("clear pv protection: %v", err)
 	}
-
-	// Reconcile until the Dataset is gone (finalizer removed once both PVC
-	// and PV are NotFound). Cap iterations.
 	for i := 0; i < 10; i++ {
 		reconcileOnce(t, r, ns, "recreate")
 		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "recreate"}, &v1alpha1.Dataset{}); err != nil {

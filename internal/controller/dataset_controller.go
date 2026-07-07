@@ -191,10 +191,22 @@ func (r *DatasetReconciler) ensurePVC(ctx context.Context, ds *v1alpha1.Dataset)
 	if pvc.DeletionTimestamp != nil {
 		return &ctrl.Result{RequeueAfter: requeueTerminating}, "", nil
 	}
-	if !metav1.IsControlledBy(pvc, ds) {
+	// Ownership is determined by the itxom.com/dataset-uid annotation stamped
+	// at create time (design §6.1), matching ensurePV/ensureDriverSecret. A
+	// PVC whose annotation matches this Dataset is owned — re-apply labels and
+	// ownerRef to recover a partial write or a stale ownerRef after a restore.
+	// A PVC with a mismatched/missing annotation is foreign and must never be
+	// mutated, even if it happens to carry an ownerRef to this Dataset.
+	if pvc.Annotations[AnnotationDatasetUID] != string(ds.UID) {
 		return nil, fmt.Sprintf("refusing to adopt foreign PVC %q", ds.Name), nil
 	}
-	return nil, "", nil
+	if err := controllerutil.SetControllerReference(ds, pvc, r.Scheme); err != nil {
+		return nil, "", err
+	}
+	desired := BuildPVC(ds)
+	pvc.Labels = desired.Labels
+	pvc.Annotations = desired.Annotations
+	return nil, "", r.Update(ctx, pvc)
 }
 
 func (r *DatasetReconciler) syncStatusFromPVC(ctx context.Context, ds *v1alpha1.Dataset) (ctrl.Result, error) {

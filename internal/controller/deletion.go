@@ -109,53 +109,8 @@ func (r *DatasetReconciler) reconcileDelete(ctx context.Context, ds *v1alpha1.Da
 		secOwned = sec.Annotations[AnnotationDatasetUID] == string(ds.UID)
 	}
 
-	// Trigger deletion of PVC if owned
-	if pvcExists {
-		if !pvcOwned {
-			r.Recorder.Event(ds, corev1.EventTypeWarning, "ForeignPVC",
-				fmt.Sprintf("skipping foreign PVC %s/%s with mismatched dataset UID", ds.Namespace, ds.Name))
-		} else {
-			if pvc.DeletionTimestamp == nil {
-				if delErr := r.Delete(ctx, pvc); delErr != nil && !apierrors.IsNotFound(delErr) {
-					return ctrl.Result{}, delErr
-				}
-			}
-		}
-	}
-
-	// Trigger deletion of PV if owned AND not bound by a foreign PVC
-	if pvExists && pvOwned {
-		foreignPVCBinds := pvcExists && !pvcOwned
-		if !foreignPVCBinds {
-			if pv.DeletionTimestamp == nil {
-				if delErr := r.Delete(ctx, pv); delErr != nil && !apierrors.IsNotFound(delErr) {
-					return ctrl.Result{}, delErr
-				}
-			}
-		} else {
-			r.Recorder.Event(ds, corev1.EventTypeWarning, "ForeignPVCBindsPV",
-				fmt.Sprintf("cannot delete owned PV %q while foreign PVC %s/%s binds it", PVName(ds), ds.Namespace, ds.Name))
-		}
-	} else if pvExists && !pvOwned {
-		r.Recorder.Event(ds, corev1.EventTypeWarning, "ForeignPV",
-			fmt.Sprintf("skipping foreign PV %q with mismatched dataset UID", PVName(ds)))
-	}
-
-	// Trigger deletion of Secret if owned
-	if secExists {
-		if !secOwned {
-			r.Recorder.Event(ds, corev1.EventTypeWarning, "ForeignSecret",
-				fmt.Sprintf("skipping foreign Secret %s/%s with mismatched dataset UID", ds.Namespace, DriverSecretName(ds)))
-		} else {
-			if sec.DeletionTimestamp == nil {
-				if delErr := r.Delete(ctx, sec); delErr != nil && !apierrors.IsNotFound(delErr) {
-					return ctrl.Result{}, delErr
-				}
-			}
-		}
-	}
-
-	// If force-delete is enabled, bypass all wait conditions and remove the finalizer immediately.
+	// force-delete bypasses the drain entirely and removes the finalizer
+	// immediately (design §6.5 escape hatch).
 	if forced {
 		controllerutil.RemoveFinalizer(ds, Finalizer)
 		if err := r.Update(ctx, ds); err != nil {
@@ -169,18 +124,48 @@ func (r *DatasetReconciler) reconcileDelete(ctx context.Context, ds *v1alpha1.Da
 		return ctrl.Result{}, nil
 	}
 
-	// Wait for PVC to be gone (if owned and exists)
-	if pvcExists && pvcOwned {
-		if err := r.setStatus(ctx, ds, v1alpha1.PhaseTerminating, "waiting for PVC to be deleted"); err != nil {
-			return ctrl.Result{}, err
+	// Ordered drain (design §6.5): PVC → PV → Secret, each waited to NotFound
+	// before the next child is touched, so a same-name recreate never races a
+	// terminating child. Foreign children fall through to their real owner.
+
+	// 1) PVC
+	if pvcExists {
+		if !pvcOwned {
+			r.Recorder.Event(ds, corev1.EventTypeWarning, "ForeignPVC",
+				fmt.Sprintf("skipping foreign PVC %s/%s with mismatched dataset UID", ds.Namespace, ds.Name))
+		} else {
+			if pvc.DeletionTimestamp == nil {
+				if delErr := r.Delete(ctx, pvc); delErr != nil && !apierrors.IsNotFound(delErr) {
+					return ctrl.Result{}, delErr
+				}
+			}
+			if err := r.setStatus(ctx, ds, v1alpha1.PhaseTerminating, "waiting for PVC to be deleted"); err != nil {
+				return ctrl.Result{}, err
+			}
+			return ctrl.Result{RequeueAfter: requeuePVCGone}, nil
 		}
-		return ctrl.Result{RequeueAfter: requeuePVCGone}, nil
 	}
 
-	// Wait for PV to be gone (if owned and exists and not blocked by foreign PVC)
-	if pvExists && pvOwned {
-		foreignPVCBinds := pvcExists && !pvcOwned
-		if !foreignPVCBinds {
+	// 2) PV (only reached once PVC is gone or foreign)
+	if pvExists {
+		if !pvOwned {
+			r.Recorder.Event(ds, corev1.EventTypeWarning, "ForeignPV",
+				fmt.Sprintf("skipping foreign PV %q with mismatched dataset UID", PVName(ds)))
+		} else if pvcExists && !pvcOwned {
+			// A foreign PVC still binds the owned PV — must not delete the PV
+			// out from under it; wait for the foreign PVC to release it.
+			r.Recorder.Event(ds, corev1.EventTypeWarning, "ForeignPVCBindsPV",
+				fmt.Sprintf("cannot delete owned PV %q while foreign PVC %s/%s binds it", PVName(ds), ds.Namespace, ds.Name))
+			if err := r.setStatus(ctx, ds, v1alpha1.PhaseTerminating, "waiting for foreign PVC to release PV"); err != nil {
+				return ctrl.Result{}, err
+			}
+			return ctrl.Result{RequeueAfter: requeuePVGone}, nil
+		} else {
+			if pv.DeletionTimestamp == nil {
+				if delErr := r.Delete(ctx, pv); delErr != nil && !apierrors.IsNotFound(delErr) {
+					return ctrl.Result{}, delErr
+				}
+			}
 			if err := r.setStatus(ctx, ds, v1alpha1.PhaseTerminating, "waiting for PV to be deleted"); err != nil {
 				return ctrl.Result{}, err
 			}
@@ -188,12 +173,22 @@ func (r *DatasetReconciler) reconcileDelete(ctx context.Context, ds *v1alpha1.Da
 		}
 	}
 
-	// Wait for Secret to be gone (if owned and exists)
-	if secExists && secOwned {
-		if err := r.setStatus(ctx, ds, v1alpha1.PhaseTerminating, "waiting for driver Secret to be deleted"); err != nil {
-			return ctrl.Result{}, err
+	// 3) driver Secret (only reached once PV is gone or foreign)
+	if secExists {
+		if !secOwned {
+			r.Recorder.Event(ds, corev1.EventTypeWarning, "ForeignSecret",
+				fmt.Sprintf("skipping foreign Secret %s/%s with mismatched dataset UID", ds.Namespace, DriverSecretName(ds)))
+		} else {
+			if sec.DeletionTimestamp == nil {
+				if delErr := r.Delete(ctx, sec); delErr != nil && !apierrors.IsNotFound(delErr) {
+					return ctrl.Result{}, delErr
+				}
+			}
+			if err := r.setStatus(ctx, ds, v1alpha1.PhaseTerminating, "waiting for driver Secret to be deleted"); err != nil {
+				return ctrl.Result{}, err
+			}
+			return ctrl.Result{RequeueAfter: requeuePVCGone}, nil
 		}
-		return ctrl.Result{RequeueAfter: requeuePVCGone}, nil
 	}
 
 	// 4) Every owned child is gone (or was foreign and skipped). Drop the
