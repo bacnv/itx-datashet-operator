@@ -394,16 +394,33 @@ func TestForceDelete(t *testing.T) {
 	}
 }
 
-// T4: bucket/prefix/endpoint updates are rejected by the API server (CEL).
+// T4: bucket/prefix/endpoint/credentialsSecret/region updates are rejected by the API server (CEL).
+// Verified under Task 9 of the rev 10 plan.
 func TestImmutableFieldsRejected(t *testing.T) {
 	ns := createNS(t)
 	createCreds(t, ns)
-	createDataset(t, ns, "frozen")
+
+	// Create dataset with all immutable fields set
+	dsInit := &v1alpha1.Dataset{
+		ObjectMeta: metav1.ObjectMeta{Name: "frozen", Namespace: ns},
+		Spec: v1alpha1.DatasetSpec{
+			Bucket:            "ml-data",
+			Prefix:            "t/",
+			Endpoint:          "https://s3.example.com",
+			CredentialsSecret: "s3-creds",
+			Region:            "us-east-1",
+		},
+	}
+	if err := k8sClient.Create(ctx, dsInit); err != nil {
+		t.Fatalf("create dataset: %v", err)
+	}
 
 	for field, mutate := range map[string]func(*v1alpha1.Dataset){
-		"bucket":   func(d *v1alpha1.Dataset) { d.Spec.Bucket = "other-bucket" },
-		"prefix":   func(d *v1alpha1.Dataset) { d.Spec.Prefix = "other/" },
-		"endpoint": func(d *v1alpha1.Dataset) { d.Spec.Endpoint = "https://other.example.com" },
+		"bucket":            func(d *v1alpha1.Dataset) { d.Spec.Bucket = "other-bucket" },
+		"prefix":            func(d *v1alpha1.Dataset) { d.Spec.Prefix = "other/" },
+		"endpoint":          func(d *v1alpha1.Dataset) { d.Spec.Endpoint = "https://other.example.com" },
+		"credentialsSecret": func(d *v1alpha1.Dataset) { d.Spec.CredentialsSecret = "other-creds" },
+		"region":            func(d *v1alpha1.Dataset) { d.Spec.Region = "eu-west-1" },
 	} {
 		ds := getDS(t, ns, "frozen")
 		mutate(ds)
@@ -413,9 +430,9 @@ func TestImmutableFieldsRejected(t *testing.T) {
 	}
 	// Mutable field still updates fine.
 	ds := getDS(t, ns, "frozen")
-	ds.Spec.Region = "eu-west-1"
+	ds.Spec.Storage = "10Gi"
 	if err := k8sClient.Update(ctx, ds); err != nil {
-		t.Fatalf("mutable region update rejected: %v", err)
+		t.Fatalf("mutable storage update rejected: %v", err)
 	}
 }
 
