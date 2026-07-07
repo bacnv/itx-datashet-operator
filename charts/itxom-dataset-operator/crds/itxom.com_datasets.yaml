@@ -65,6 +65,9 @@ spec:
               credentialsSecret:
                 minLength: 1
                 type: string
+                x-kubernetes-validations:
+                - message: credentialsSecret is immutable
+                  rule: self == oldSelf
               endpoint:
                 minLength: 1
                 type: string
@@ -82,6 +85,9 @@ spec:
                   rule: self == oldSelf
               region:
                 type: string
+                x-kubernetes-validations:
+                - message: region is immutable
+                  rule: self == oldSelf
               storage:
                 default: 5Gi
                 type: string

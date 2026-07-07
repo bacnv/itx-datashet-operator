@@ -6,6 +6,6 @@ metadata:
 provisioner: ru.yandex.s3.csi
 parameters:
   mounter: {{ (index .Values "csi-s3-chart").mounter }}
-volumeBindingMode: WaitForFirstConsumer
+volumeBindingMode: Immediate
 reclaimPolicy: Retain
 {{- end }}

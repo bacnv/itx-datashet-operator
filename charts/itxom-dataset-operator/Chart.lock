@@ -1,0 +1,6 @@
+dependencies:
+- name: csi-s3-chart
+  repository: ""
+  version: 0.43.7
+digest: sha256:1946dbaa0721cd36a63185331c08163b7e11e78bfbaa94eb7f703c7adcddc9d5
+generated: "2026-07-07T20:47:02.820789+07:00"
