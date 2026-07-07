@@ -10,5 +10,9 @@
       "depNameTemplate": "yandex-cloud/k8s-csi-s3",
       "datasourceTemplate": "github-releases"
     }
-  ]
+  ],
+  "dockerfile": {
+    "enabled": true,
+    "description": "Track digest-pinned base images in Dockerfile (golang, alpine, distroless)"
+  }
 }
