@@ -1,0 +1,124 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.14.0
+  name: datasets.itxom.com
+spec:
+  group: itxom.com
+  names:
+    kind: Dataset
+    listKind: DatasetList
+    plural: datasets
+    singular: dataset
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.usedByCount
+      name: Used-By
+      type: integer
+    - jsonPath: .spec.bucket
+      name: Bucket
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            properties:
+              accessMode:
+                default: ReadOnlyMany
+                enum:
+                - ReadOnlyMany
+                - ReadWriteMany
+                type: string
+              bucket:
+                minLength: 3
+                type: string
+                x-kubernetes-validations:
+                - message: bucket is immutable
+                  rule: self == oldSelf
+              credentialsSecret:
+                minLength: 1
+                type: string
+                x-kubernetes-validations:
+                - message: credentialsSecret is immutable
+                  rule: self == oldSelf
+              endpoint:
+                minLength: 1
+                type: string
+                x-kubernetes-validations:
+                - message: endpoint is immutable
+                  rule: self == oldSelf
+              mountOptions:
+                items:
+                  type: string
+                type: array
+              prefix:
+                type: string
+                x-kubernetes-validations:
+                - message: prefix is immutable
+                  rule: self == oldSelf
+              region:
+                type: string
+                x-kubernetes-validations:
+                - message: region is immutable
+                  rule: self == oldSelf
+              storage:
+                default: 5Gi
+                type: string
+              storageClassName:
+                default: k8s-csi-s3
+                type: string
+            required:
+            - bucket
+            - credentialsSecret
+            - endpoint
+            type: object
+          status:
+            properties:
+              lastUpdated:
+                format: date-time
+                type: string
+              message:
+                type: string
+              phase:
+                type: string
+              pvcName:
+                type: string
+              usedBy:
+                items:
+                  type: string
+                type: array
+              usedByCount:
+                type: integer
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

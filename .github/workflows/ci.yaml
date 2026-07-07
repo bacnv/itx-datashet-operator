@@ -1,0 +1,71 @@
+name: ci
+on:
+  push: {branches: [main]}
+  pull_request: {}
+  schedule:
+    - cron: "0 2 * * 1"   # weekly rescan (design §12)
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version: "1.25.9"}
+      - run: make test
+      - run: go vet ./...
+
+  vulncheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version: "1.25.9"}
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.3 ./...
+      - run: |
+          cd third_party/k8s-csi-s3 && go run golang.org/x/vuln/cmd/govulncheck@v1.1.3 ./...
+      - run: |
+          cd third_party/geesefs && go run golang.org/x/vuln/cmd/govulncheck@v1.1.3 ./...
+
+  image:
+    runs-on: ubuntu-latest
+    needs: [test, vulncheck]
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build --target operator -t itxom-dataset-operator:${{ github.sha }} .
+      - run: docker build --target csi      -t itxom-csi-s3:${{ github.sha }} .
+      - name: Trivy scan operator (fail on HIGH/CRITICAL with fix)
+        uses: aquasecurity/trivy-action@0.24.0
+        with:
+          image-ref: itxom-dataset-operator:${{ github.sha }}
+          exit-code: "1"
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+      - name: Trivy scan csi-s3 (fail on HIGH/CRITICAL with fix)
+        uses: aquasecurity/trivy-action@0.24.0
+        with:
+          image-ref: itxom-csi-s3:${{ github.sha }}
+          exit-code: "1"
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+      - name: SBOM (operator)
+        uses: anchore/sbom-action@v0
+        with:
+          image: itxom-dataset-operator:${{ github.sha }}
+          format: spdx-json
+          output-file: sbom-operator.spdx.json
+      - name: SBOM (csi-s3)
+        uses: anchore/sbom-action@v0
+        with:
+          image: itxom-csi-s3:${{ github.sha }}
+          format: spdx-json
+          output-file: sbom-csi.spdx.json
+      - uses: actions/upload-artifact@v4
+        with: {name: sbom, path: sbom-*.spdx.json}
+
+  helm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: helm lint charts/itxom-dataset-operator
+      - run: helm template t charts/itxom-dataset-operator > /dev/null

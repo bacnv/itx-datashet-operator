@@ -1,0 +1,11 @@
+{{- if .Values.storageClass.create }}
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: {{ .Values.storageClass.name }}
+provisioner: ru.yandex.s3.csi
+parameters:
+  mounter: {{ (index .Values "csi-s3-chart").mounter }}
+volumeBindingMode: Immediate
+reclaimPolicy: Retain
+{{- end }}

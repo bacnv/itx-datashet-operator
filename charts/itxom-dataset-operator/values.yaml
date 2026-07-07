@@ -1,0 +1,35 @@
+global:
+  dockerRegistrySecret: ""            # same key as Datashim
+  baseRepo: ""
+  arch: "amd64"
+  affinity: {}
+  sidecars:
+    kubeletPath: "/var/lib/kubelet"
+    baseRepo: "registry.k8s.io/sig-storage"
+    images:
+      externalAttacher:
+        image: "csi-attacher"
+        tag: "v4.7.0"
+      nodeDriverRegistrar:
+        image: "csi-node-driver-registrar"
+        tag: "v2.12.0"
+      externalProvisioner:
+        image: "csi-provisioner"
+        tag: "v5.1.0"
+
+csi-s3-chart:
+  enabled: true
+  mounter: "geesefs"
+  csis3:
+    image: "itxom-csi-s3"              # built from vendored third_party/ source (design §12)
+    tag: "0.43.7"                      # pinned upstream tag
+  affinity: {}
+
+dataset-operator-chart:
+  datasetoperator:
+    image: "itxom-dataset-operator"
+    tag: "0.1.0"
+
+storageClass:
+  create: true
+  name: "k8s-csi-s3"
