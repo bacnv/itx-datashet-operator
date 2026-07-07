@@ -276,6 +276,7 @@ func TestUsedByTracking(t *testing.T) {
 	}
 }
 
+// Verified under Task 8 of the rev 10 plan.
 // T3: delete not-in-use Dataset → PV deleted, finalizer removed, CR gone.
 func TestDeleteNotInUse(t *testing.T) {
 	ns := createNS(t)
@@ -331,6 +332,7 @@ func TestDeleteNotInUse(t *testing.T) {
 	}
 }
 
+// Verified under Task 8 of the rev 10 plan.
 // T3b: delete in-use Dataset → Terminating, Warning event, waits.
 func TestDeleteInUseWarns(t *testing.T) {
 	ns := createNS(t)
@@ -366,6 +368,7 @@ func TestDeleteInUseWarns(t *testing.T) {
 	}
 }
 
+// Verified under Task 8 of the rev 10 plan.
 // T3c: force-delete annotation bypasses the in-use wait.
 func TestForceDelete(t *testing.T) {
 	ns := createNS(t)
