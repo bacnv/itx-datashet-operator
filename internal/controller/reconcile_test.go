@@ -255,6 +255,7 @@ func makeRunningPod(t *testing.T, ns, name, claim string) {
 	}
 }
 
+// Verified under Task 7 of the rev 10 plan.
 // T5c: usedBy/usedByCount reflect Running pods mounting the PVC.
 func TestUsedByTracking(t *testing.T) {
 	ns := createNS(t)
