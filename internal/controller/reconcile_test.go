@@ -850,3 +850,41 @@ done:
 		t.Fatalf("DatasetInUse events = %d over 5 reconciles, want <= 1", eventCount)
 	}
 }
+
+// T5e: region and credentialsSecret updates are rejected by the API server (CEL immutability).
+func TestRegionAndCredentialsSecretImmutable(t *testing.T) {
+	ns := createNS(t)
+	createCreds(t, ns)
+	// Create Dataset with both region and credentialsSecret set.
+	ds := &v1alpha1.Dataset{
+		ObjectMeta: metav1.ObjectMeta{Name: "rc-frozen", Namespace: ns},
+		Spec: v1alpha1.DatasetSpec{
+			Bucket: "ml-data", Prefix: "t/", Endpoint: "https://s3.example.com",
+			CredentialsSecret: "s3-creds", Region: "us-east-1",
+		},
+	}
+	if err := k8sClient.Create(ctx, ds); err != nil {
+		t.Fatalf("create dataset: %v", err)
+	}
+
+	// Changing credentialsSecret must be rejected.
+	ds = getDS(t, ns, "rc-frozen")
+	ds.Spec.CredentialsSecret = "other-creds"
+	if err := k8sClient.Update(ctx, ds); err == nil {
+		t.Fatal("update of credentialsSecret was accepted, want rejected by CEL")
+	}
+
+	// Changing region must be rejected.
+	ds = getDS(t, ns, "rc-frozen")
+	ds.Spec.Region = "eu-west-1"
+	if err := k8sClient.Update(ctx, ds); err == nil {
+		t.Fatal("update of region was accepted, want rejected by CEL")
+	}
+
+	// A mutable field (storage) still updates fine when region/credentialsSecret unchanged.
+	ds = getDS(t, ns, "rc-frozen")
+	ds.Spec.Storage = "10Gi"
+	if err := k8sClient.Update(ctx, ds); err != nil {
+		t.Fatalf("mutable storage update rejected: %v", err)
+	}
+}
