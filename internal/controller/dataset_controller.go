@@ -3,10 +3,12 @@ package controller
 import (
 	"context"
 	"fmt"
+	"maps"
 	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -138,12 +140,20 @@ func (r *DatasetReconciler) ensureDriverSecret(ctx context.Context, ds *v1alpha1
 		return fmt.Sprintf("refusing to adopt foreign driver Secret %q", DriverSecretName(ds)), nil
 	}
 	// Owned: reflect current credentials and re-apply ownerRef/labels/annotations
-	// (recovers a partial write or a stale ownerRef after a restore).
-	existing.StringData = desired.StringData
+	// (recovers a partial write or a stale ownerRef after a restore). Write only
+	// on real drift: every Update fires the Owns(Secret) watch and requeues.
+	before := existing.DeepCopy()
+	existing.Data = map[string][]byte{}
+	for k, v := range desired.StringData {
+		existing.Data[k] = []byte(v)
+	}
 	existing.Labels = desired.Labels
 	existing.Annotations = desired.Annotations
 	if err := controllerutil.SetControllerReference(ds, existing, r.Scheme); err != nil {
 		return "", err
+	}
+	if equality.Semantic.DeepEqual(before, existing) {
+		return "", nil
 	}
 	return "", r.Update(ctx, existing)
 }
@@ -200,12 +210,24 @@ func (r *DatasetReconciler) ensurePVC(ctx context.Context, ds *v1alpha1.Dataset)
 	if pvc.Annotations[AnnotationDatasetUID] != string(ds.UID) {
 		return nil, fmt.Sprintf("refusing to adopt foreign PVC %q", ds.Name), nil
 	}
+	before := pvc.DeepCopy()
 	if err := controllerutil.SetControllerReference(ds, pvc, r.Scheme); err != nil {
 		return nil, "", err
 	}
 	desired := BuildPVC(ds)
-	pvc.Labels = desired.Labels
-	pvc.Annotations = desired.Annotations
+	// Merge, don't replace: the PV controller adds its own annotations
+	// (pv.kubernetes.io/bind-completed, ...) and must keep them.
+	if pvc.Labels == nil {
+		pvc.Labels = map[string]string{}
+	}
+	maps.Copy(pvc.Labels, desired.Labels)
+	if pvc.Annotations == nil {
+		pvc.Annotations = map[string]string{}
+	}
+	maps.Copy(pvc.Annotations, desired.Annotations)
+	if equality.Semantic.DeepEqual(before, pvc) {
+		return nil, "", nil
+	}
 	return nil, "", r.Update(ctx, pvc)
 }
 
@@ -239,15 +261,23 @@ func (r *DatasetReconciler) setStatus(ctx context.Context, ds *v1alpha1.Dataset,
 	if err != nil {
 		return err
 	}
-	ds.Status.Phase = phase
-	ds.Status.Message = message
-	ds.Status.PVCName = ds.Name
-	ds.Status.UsedByCount = len(pods)
+	want := v1alpha1.DatasetStatus{
+		Phase: phase, Message: message, PVCName: ds.Name, UsedByCount: len(pods),
+		LastUpdated: ds.Status.LastUpdated,
+	}
 	if len(pods) > usedByNameCap {
 		pods = pods[:usedByNameCap]
 	}
-	ds.Status.UsedBy = pods
-	ds.Status.LastUpdated = metav1.Now()
+	if len(pods) > 0 {
+		want.UsedBy = pods
+	}
+	// Semantic no-op: skip the write. LastUpdated marks the last real change;
+	// bumping it every reconcile re-triggers the For(Dataset) watch forever.
+	if equality.Semantic.DeepEqual(ds.Status, want) {
+		return nil
+	}
+	want.LastUpdated = metav1.Now()
+	ds.Status = want
 	return r.Status().Update(ctx, ds)
 }
 

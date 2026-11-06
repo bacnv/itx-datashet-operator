@@ -97,17 +97,21 @@ func TestBuildPV(t *testing.T) {
 		t.Fatal("PV reclaim policy must be Retain")
 	}
 	csi := pv.Spec.CSI
-	if csi.Driver != "ru.yandex.s3.csi" || csi.VolumeHandle != "ml-data/t/2024/" {
+	if csi.Driver != "ru.yandex.s3.csi" || csi.VolumeHandle != "itxom-dataset-uid-1" {
 		t.Fatalf("csi = %+v", csi)
 	}
 	if csi.VolumeAttributes["capacity"] != "5Gi" {
 		t.Fatalf("capacity attr = %q", csi.VolumeAttributes["capacity"])
 	}
-	if _, ok := csi.VolumeAttributes["bucket"]; ok {
-		t.Fatalf("bucket must not be a volumeAttribute: %v", csi.VolumeAttributes)
+	if csi.VolumeAttributes[AttrBucket] != "ml-data" || csi.VolumeAttributes[AttrPrefix] != "t/2024/" {
+		t.Fatalf("bucket/prefix attrs = %v", csi.VolumeAttributes)
 	}
-	if _, ok := csi.VolumeAttributes["prefix"]; ok {
-		t.Fatalf("prefix must not be a volumeAttribute: %v", csi.VolumeAttributes)
+	// Upstream "bucket" key would make the provisioner semantics leak in.
+	if _, ok := csi.VolumeAttributes["bucket"]; ok {
+		t.Fatalf("bucket must not be an upstream volumeAttribute: %v", csi.VolumeAttributes)
+	}
+	if csi.ReadOnly {
+		t.Fatal("ReadWriteMany PV must not be CSI readOnly")
 	}
 	if csi.VolumeAttributes["mounter"] != "geesefs" || csi.VolumeAttributes["options"] != "--memory-limit 1000 --dir-mode 0777" {
 		t.Fatalf("volumeAttributes = %v", csi.VolumeAttributes)
@@ -150,11 +154,38 @@ func TestBuildPVC(t *testing.T) {
 	}
 }
 
+// Two Datasets pointing at the same bucket/prefix (other namespace, endpoint
+// or creds) must get distinct volume handles: the node plugin keys staging
+// and the GeeseFS systemd unit on it.
+func TestVolumeHandleUniquePerDataset(t *testing.T) {
+	a := testDataset()
+	b := testDataset()
+	b.Namespace, b.UID, b.Spec.Endpoint = "other", "dataset-uid-2", "https://other.example.com"
+	ha, hb := BuildPV(a).Spec.CSI.VolumeHandle, BuildPV(b).Spec.CSI.VolumeHandle
+	if ha == hb {
+		t.Fatalf("volume handles collide: %q", ha)
+	}
+	for _, d := range []*v1alpha1.Dataset{a, b} {
+		attrs := BuildPV(d).Spec.CSI.VolumeAttributes
+		if attrs[AttrBucket] != "ml-data" || attrs[AttrPrefix] != "t/2024/" {
+			t.Fatalf("bucket/prefix attrs = %v", attrs)
+		}
+	}
+}
+
 func TestVolumeHandleNoPrefix(t *testing.T) {
 	d := testDataset()
 	d.Spec.Prefix = ""
-	pv := BuildPV(d)
-	if pv.Spec.CSI.VolumeHandle != "ml-data" {
-		t.Fatalf("volumeHandle without prefix = %q, want ml-data", pv.Spec.CSI.VolumeHandle)
+	attrs := BuildPV(d).Spec.CSI.VolumeAttributes
+	if p, ok := attrs[AttrPrefix]; !ok || p != "" || attrs[AttrBucket] != "ml-data" {
+		t.Fatalf("no-prefix attrs = %v", attrs)
+	}
+}
+
+func TestPVReadOnlyForReadOnlyMany(t *testing.T) {
+	d := testDataset()
+	d.Spec.AccessMode = "ReadOnlyMany"
+	if !BuildPV(d).Spec.CSI.ReadOnly {
+		t.Fatal("ReadOnlyMany PV must set CSI readOnly=true")
 	}
 }
