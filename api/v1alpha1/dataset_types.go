@@ -11,6 +11,16 @@ const (
 	PhaseTerminating = "Terminating"
 )
 
+// Optional fields cannot use a field-level "self == oldSelf" rule: it does not
+// fire when the field is added or removed. Compare presence-normalized values
+// here. accessMode/storageClassName/storage/mountOptions are immutable because
+// a bound PV/PVC cannot be changed in place; delete + recreate the Dataset.
+// +kubebuilder:validation:XValidation:rule="(has(self.prefix) ? self.prefix : \"\") == (has(oldSelf.prefix) ? oldSelf.prefix : \"\")",message="prefix is immutable"
+// +kubebuilder:validation:XValidation:rule="(has(self.region) ? self.region : \"\") == (has(oldSelf.region) ? oldSelf.region : \"\")",message="region is immutable"
+// +kubebuilder:validation:XValidation:rule="(has(self.accessMode) ? self.accessMode : \"\") == (has(oldSelf.accessMode) ? oldSelf.accessMode : \"\")",message="accessMode is immutable"
+// +kubebuilder:validation:XValidation:rule="(has(self.storageClassName) ? self.storageClassName : \"\") == (has(oldSelf.storageClassName) ? oldSelf.storageClassName : \"\")",message="storageClassName is immutable"
+// +kubebuilder:validation:XValidation:rule="(has(self.storage) ? self.storage : \"\") == (has(oldSelf.storage) ? oldSelf.storage : \"\")",message="storage is immutable"
+// +kubebuilder:validation:XValidation:rule="(has(self.mountOptions) ? self.mountOptions : []) == (has(oldSelf.mountOptions) ? oldSelf.mountOptions : [])",message="mountOptions is immutable"
 type DatasetSpec struct {
 	// +kubebuilder:validation:MinLength=3
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="bucket is immutable"
@@ -22,10 +32,8 @@ type DatasetSpec struct {
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="credentialsSecret is immutable"
 	CredentialsSecret string `json:"credentialsSecret"`
 	// +optional
-	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="prefix is immutable"
 	Prefix string `json:"prefix,omitempty"`
 	// +optional
-	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="region is immutable"
 	Region string `json:"region,omitempty"`
 	// +optional
 	// +kubebuilder:default=ReadOnlyMany

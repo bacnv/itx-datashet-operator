@@ -3,6 +3,7 @@ package controller
 import (
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -571,12 +572,79 @@ func TestImmutableFieldsRejected(t *testing.T) {
 			t.Fatalf("update of immutable field %q was accepted", field)
 		}
 	}
-	// Mutable field still updates fine.
+	// Metadata stays mutable; an unchanged spec (with defaults) is accepted.
 	ds := getDS(t, ns, "frozen")
-	ds.Spec.Storage = "10Gi"
+	ds.Labels = map[string]string{"team": "ml"}
 	if err := k8sClient.Update(ctx, ds); err != nil {
-		t.Fatalf("mutable storage update rejected: %v", err)
+		t.Fatalf("metadata-only update rejected: %v", err)
 	}
+}
+
+// Optional immutable fields must reject add, remove and change; fields the
+// controller cannot apply to a bound PV/PVC (accessMode, storageClassName,
+// storage, mountOptions) are immutable too. Changing them = delete + recreate.
+func TestOptionalAndPVFieldsImmutable(t *testing.T) {
+	ns := createNS(t)
+	base := v1alpha1.DatasetSpec{
+		Bucket: "ml-data", Endpoint: "https://s3.example.com", CredentialsSecret: "s3-creds",
+	}
+	create := func(name string, mut func(*v1alpha1.DatasetSpec)) {
+		t.Helper()
+		spec := base
+		mut(&spec)
+		if err := k8sClient.Create(ctx, &v1alpha1.Dataset{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}, Spec: spec,
+		}); err != nil {
+			t.Fatalf("create %s: %v", name, err)
+		}
+	}
+	create("with", func(s *v1alpha1.DatasetSpec) {
+		s.Prefix, s.Region, s.MountOptions = "t/", "us-east-1", []string{"--dir-mode", "0777"}
+	})
+	create("without", func(s *v1alpha1.DatasetSpec) {})
+
+	for _, tc := range []struct {
+		name string
+		mut  func(*v1alpha1.DatasetSpec)
+	}{
+		{"with", func(s *v1alpha1.DatasetSpec) { s.Prefix = "" }},
+		{"with", func(s *v1alpha1.DatasetSpec) { s.Prefix = "other/" }},
+		{"with", func(s *v1alpha1.DatasetSpec) { s.Region = "" }},
+		{"with", func(s *v1alpha1.DatasetSpec) { s.Region = "eu-west-1" }},
+		{"with", func(s *v1alpha1.DatasetSpec) { s.MountOptions = nil }},
+		{"with", func(s *v1alpha1.DatasetSpec) { s.MountOptions = []string{"--dir-mode", "0755"} }},
+		{"without", func(s *v1alpha1.DatasetSpec) { s.Prefix = "t/" }},
+		{"without", func(s *v1alpha1.DatasetSpec) { s.Region = "elsewhere" }},
+		{"without", func(s *v1alpha1.DatasetSpec) { s.MountOptions = []string{"--dir-mode", "0777"} }},
+		{"without", func(s *v1alpha1.DatasetSpec) { s.AccessMode = "ReadWriteMany" }},
+		{"without", func(s *v1alpha1.DatasetSpec) { s.StorageClassName = "other" }},
+		{"without", func(s *v1alpha1.DatasetSpec) { s.Storage = "10Gi" }},
+	} {
+		ds := getDS(t, ns, tc.name)
+		before := ds.Spec
+		tc.mut(&ds.Spec)
+		if err := k8sClient.Update(ctx, ds); err == nil {
+			t.Fatalf("%s: spec change %+v -> %+v accepted, want rejected", tc.name, before, ds.Spec)
+		}
+	}
+
+	// Unchanged spec (defaults filled in by the API server) stays valid.
+	for _, name := range []string{"with", "without"} {
+		ds := getDS(t, ns, name)
+		if ds.Spec.AccessMode != "ReadOnlyMany" || ds.Spec.Storage != "5Gi" {
+			t.Fatalf("defaults not applied: %+v", ds.Spec)
+		}
+		ds.Annotations = map[string]string{"touched": "yes"}
+		if err := k8sClient.Update(ctx, ds); err != nil {
+			t.Fatalf("%s: unchanged spec rejected: %v", name, err)
+		}
+	}
+
+	// Workflow for a different storage/accessMode: delete + recreate.
+	if err := k8sClient.Delete(ctx, getDS(t, ns, "without")); err != nil {
+		t.Fatal(err)
+	}
+	create("without", func(s *v1alpha1.DatasetSpec) { s.Storage, s.AccessMode = "10Gi", "ReadWriteMany" })
 }
 
 // Existing PV with same generated name but wrong/missing Dataset UID is foreign.
@@ -1058,10 +1126,89 @@ func TestRegionAndCredentialsSecretImmutable(t *testing.T) {
 		t.Fatal("update of region was accepted, want rejected by CEL")
 	}
 
-	// A mutable field (storage) still updates fine when region/credentialsSecret unchanged.
+	// Storage is immutable as well (cannot resize a bound static PV/PVC).
 	ds = getDS(t, ns, "rc-frozen")
 	ds.Spec.Storage = "10Gi"
-	if err := k8sClient.Update(ctx, ds); err != nil {
-		t.Fatalf("mutable storage update rejected: %v", err)
+	if err := k8sClient.Update(ctx, ds); err == nil {
+		t.Fatal("update of storage was accepted, want rejected by CEL")
+	}
+}
+
+// A Ready, unchanged Dataset must cause zero writes on re-reconcile, even
+// after the clock ticks past LastUpdated's 1s resolution: no status write
+// and no Update of the owned driver Secret / PVC (each would re-fire a watch
+// and requeue forever).
+func TestSteadyStateNoWrites(t *testing.T) {
+	ns := createNS(t)
+	createCreds(t, ns)
+	createDataset(t, ns, "steady")
+	r := newReconciler()
+	reconcileOnce(t, r, ns, "steady")
+	bindPVC(t, ns, "steady")
+	reconcileOnce(t, r, ns, "steady")
+
+	rvs := func() [3]string {
+		ds := getDS(t, ns, "steady")
+		pvc := &corev1.PersistentVolumeClaim{}
+		sec := &corev1.Secret{}
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "steady"}, pvc); err != nil {
+			t.Fatal(err)
+		}
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: DriverSecretName(ds)}, sec); err != nil {
+			t.Fatal(err)
+		}
+		return [3]string{ds.ResourceVersion, pvc.ResourceVersion, sec.ResourceVersion}
+	}
+	before := rvs()
+	if getDS(t, ns, "steady").Status.Phase != v1alpha1.PhaseReady {
+		t.Fatal("not Ready")
+	}
+	time.Sleep(1100 * time.Millisecond)
+	reconcileOnce(t, r, ns, "steady")
+	reconcileOnce(t, r, ns, "steady")
+	if after := rvs(); after != before {
+		t.Fatalf("steady-state reconcile wrote objects: RV (dataset,pvc,secret) %v -> %v", before, after)
+	}
+
+	// A real change still updates status and LastUpdated.
+	lu := getDS(t, ns, "steady").Status.LastUpdated
+	makeRunningPod(t, ns, "consumer", "steady")
+	reconcileOnce(t, r, ns, "steady")
+	ds := getDS(t, ns, "steady")
+	if ds.Status.UsedByCount != 1 || !ds.Status.LastUpdated.After(lu.Time) {
+		t.Fatalf("status not updated on real change: %+v", ds.Status)
+	}
+}
+
+// A PV created before the per-Dataset volumeHandle (handle "bucket/prefix",
+// no bucket attrs) is still adopted as-is: never replaced or rewritten.
+func TestLegacyPVKept(t *testing.T) {
+	ns := createNS(t)
+	createCreds(t, ns)
+	ds := createDataset(t, ns, "legacy")
+	legacy := BuildPV(ds)
+	legacy.Spec.CSI.VolumeHandle = "ml-data/t/"
+	delete(legacy.Spec.CSI.VolumeAttributes, AttrBucket)
+	delete(legacy.Spec.CSI.VolumeAttributes, AttrPrefix)
+	if err := k8sClient.Create(ctx, legacy); err != nil {
+		t.Fatal(err)
+	}
+	r := newReconciler()
+	reconcileOnce(t, r, ns, "legacy")
+	bindPVC(t, ns, "legacy")
+	reconcileOnce(t, r, ns, "legacy")
+
+	pv := &corev1.PersistentVolume{}
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: PVName(ds)}, pv); err != nil {
+		t.Fatal(err)
+	}
+	if pv.UID != legacy.UID {
+		t.Fatal("legacy PV was replaced")
+	}
+	if pv.Spec.CSI.VolumeHandle != "ml-data/t/" {
+		t.Fatalf("legacy volumeHandle rewritten to %q", pv.Spec.CSI.VolumeHandle)
+	}
+	if got := getDS(t, ns, "legacy").Status.Phase; got != v1alpha1.PhaseReady {
+		t.Fatalf("phase = %s, want Ready", got)
 	}
 }

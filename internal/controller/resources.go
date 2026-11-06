@@ -21,6 +21,9 @@ const (
 	AnnotationPVNameInput = "itxom.com/pv-name-input"
 	usedByNameCap         = 20
 	csiDriverName         = "ru.yandex.s3.csi"
+	// Must match third_party/k8s-csi-s3/pkg/driver (volumeBucketPrefix).
+	AttrBucket = "itxom.com/bucket"
+	AttrPrefix = "itxom.com/prefix"
 )
 
 var defaultGeeseFSOptions = []string{"--memory-limit", "1000"}
@@ -87,10 +90,12 @@ func BuildDriverSecret(d *v1alpha1.Dataset, creds *corev1.Secret) *corev1.Secret
 }
 
 func BuildPV(d *v1alpha1.Dataset) *corev1.PersistentVolume {
-	handle := d.Spec.Bucket
-	if d.Spec.Prefix != "" {
-		handle += "/" + d.Spec.Prefix
-	}
+	// VolumeHandle must be unique per Dataset: the CSI node plugin keys the
+	// staging path and the GeeseFS systemd unit on it, so two Datasets with the
+	// same bucket/prefix (other namespace/endpoint/creds) must not share it.
+	// bucket/prefix travel as volumeAttributes; legacy PVs (handle
+	// "bucket/prefix", no attributes) are left untouched and still resolve.
+	handle := "itxom-" + string(d.UID)
 	ref := &corev1.SecretReference{Name: DriverSecretName(d), Namespace: d.Namespace}
 	fs := corev1.PersistentVolumeFilesystem
 	return &corev1.PersistentVolume{
@@ -110,8 +115,11 @@ func BuildPV(d *v1alpha1.Dataset) *corev1.PersistentVolume {
 				CSI: &corev1.CSIPersistentVolumeSource{
 					Driver:       csiDriverName,
 					VolumeHandle: handle,
+					ReadOnly:     d.Spec.AccessMode == string(corev1.ReadOnlyMany),
 					VolumeAttributes: map[string]string{
 						"capacity": d.Spec.Storage,
+						AttrBucket: d.Spec.Bucket,
+						AttrPrefix: d.Spec.Prefix,
 						"mounter":  "geesefs",
 						"options":  mountOptions(d),
 					},

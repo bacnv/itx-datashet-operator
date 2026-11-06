@@ -49,6 +49,11 @@ spec:
           metadata:
             type: object
           spec:
+            description: |-
+              Optional fields cannot use a field-level "self == oldSelf" rule: it does not
+              fire when the field is added or removed. Compare presence-normalized values
+              here. accessMode/storageClassName/storage/mountOptions are immutable because
+              a bound PV/PVC cannot be changed in place; delete + recreate the Dataset.
             properties:
               accessMode:
                 default: ReadOnlyMany
@@ -80,14 +85,8 @@ spec:
                 type: array
               prefix:
                 type: string
-                x-kubernetes-validations:
-                - message: prefix is immutable
-                  rule: self == oldSelf
               region:
                 type: string
-                x-kubernetes-validations:
-                - message: region is immutable
-                  rule: self == oldSelf
               storage:
                 default: 5Gi
                 type: string
@@ -99,6 +98,25 @@ spec:
             - credentialsSecret
             - endpoint
             type: object
+            x-kubernetes-validations:
+            - message: prefix is immutable
+              rule: '(has(self.prefix) ? self.prefix : "") == (has(oldSelf.prefix)
+                ? oldSelf.prefix : "")'
+            - message: region is immutable
+              rule: '(has(self.region) ? self.region : "") == (has(oldSelf.region)
+                ? oldSelf.region : "")'
+            - message: accessMode is immutable
+              rule: '(has(self.accessMode) ? self.accessMode : "") == (has(oldSelf.accessMode)
+                ? oldSelf.accessMode : "")'
+            - message: storageClassName is immutable
+              rule: '(has(self.storageClassName) ? self.storageClassName : "") ==
+                (has(oldSelf.storageClassName) ? oldSelf.storageClassName : "")'
+            - message: storage is immutable
+              rule: '(has(self.storage) ? self.storage : "") == (has(oldSelf.storage)
+                ? oldSelf.storage : "")'
+            - message: mountOptions is immutable
+              rule: '(has(self.mountOptions) ? self.mountOptions : []) == (has(oldSelf.mountOptions)
+                ? oldSelf.mountOptions : [])'
           status:
             properties:
               lastUpdated:

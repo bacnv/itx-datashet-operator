@@ -70,6 +70,10 @@ spec:
         app: csi-s3-provisioner
     spec:
       serviceAccount: csi-s3-provisioner-sa
+      {{- with .Values.global.dockerRegistrySecret }}
+      imagePullSecrets:
+        - name: {{ . }}
+      {{- end }}
       tolerations:
         - key: node-role.kubernetes.io/master
           operator: Exists

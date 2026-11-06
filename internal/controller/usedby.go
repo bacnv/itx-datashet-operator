@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -31,6 +32,7 @@ func (r *DatasetReconciler) runningPodsUsing(ctx context.Context, namespace, cla
 			}
 		}
 	}
+	slices.Sort(names) // stable order so unchanged usage is a status no-op
 	return names, nil
 }
 

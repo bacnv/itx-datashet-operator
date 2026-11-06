@@ -20,9 +20,9 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"regexp"
 	"strconv"
+	"syscall"
 
 	"github.com/golang/glog"
 	"github.com/yandex-cloud/k8s-csi-s3/pkg/mounter"
@@ -89,7 +89,7 @@ func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	}
 	if notMnt {
 		// Staged mount is dead by some reason. Revive it
-		bucketName, prefix := volumeIDToBucketPrefix(volumeID)
+		bucketName, prefix := volumeBucketPrefix(volumeID, req.GetVolumeContext())
 		s3Client, err := s3.NewClientFromSecret(req.GetSecrets())
 		if err != nil {
 			return nil, fmt.Errorf("failed to initialize S3 client: %s", err)
@@ -104,28 +104,24 @@ func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 		}
 	}
 
+	// itxom patch: honour readonly. Only the per-pod bind mount is made ro;
+	// the shared staging mount stays as-is so RW publishes are unaffected.
+	readOnly := req.GetReadonly() || isReaderOnly(req.GetVolumeCapability())
+
 	notMnt, err = checkMount(targetPath)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	if !notMnt {
+		// Idempotent. ponytail: a target bind-mounted rw by an older driver
+		// stays rw until the pod is recreated — remounting it here would not
+		// propagate to the host, and unmounting would yank it from the pod.
 		return &csi.NodePublishVolumeResponse{}, nil
 	}
 
-	// TODO: Implement readOnly & mountFlags
-	readOnly := req.GetReadonly()
-	mountFlags := req.GetVolumeCapability().GetMount().GetMountFlags()
-	attrib := req.GetVolumeContext()
-
-	glog.V(4).Infof("target %v\nreadonly %v\nvolumeId %v\nattributes %v\nmountflags %v\n",
-		targetPath, readOnly, volumeID, attrib, mountFlags)
-
-	cmd := exec.Command("mount", "--bind", stagingTargetPath, targetPath)
-	cmd.Stderr = os.Stderr
-	glog.V(3).Infof("Binding volume %v from %v to %v", volumeID, stagingTargetPath, targetPath)
-	out, err := cmd.Output()
-	if err != nil {
-		return nil, fmt.Errorf("Error running mount --bind %v %v: %s", stagingTargetPath, targetPath, out)
+	glog.V(3).Infof("Binding volume %v from %v to %v (readonly=%v)", volumeID, stagingTargetPath, targetPath, readOnly)
+	if err := bindMount(stagingTargetPath, targetPath, readOnly); err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
 	}
 
 	glog.V(4).Infof("s3: volume %s successfully mounted to %s", volumeID, targetPath)
@@ -156,7 +152,7 @@ func (ns *nodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpu
 func (ns *nodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {
 	volumeID := req.GetVolumeId()
 	stagingTargetPath := req.GetStagingTargetPath()
-	bucketName, prefix := volumeIDToBucketPrefix(volumeID)
+	bucketName, prefix := volumeBucketPrefix(volumeID, req.GetVolumeContext())
 
 	// Check arguments
 	if len(volumeID) == 0 {
@@ -270,4 +266,61 @@ func checkMount(targetPath string) (bool, error) {
 		}
 	}
 	return notMnt, nil
+}
+
+// itxom patch: the itxom operator sets a per-Dataset volumeHandle (so the
+// staging path and GeeseFS systemd unit are never shared between Datasets)
+// and passes bucket/prefix as volume attributes. PVs without these
+// attributes (legacy itxom PVs and upstream dynamic volumes) keep resolving
+// bucket/prefix from the volume ID.
+const (
+	bucketAttr = "itxom.com/bucket"
+	prefixAttr = "itxom.com/prefix"
+)
+
+func volumeBucketPrefix(volumeID string, volumeContext map[string]string) (string, string) {
+	if b := volumeContext[bucketAttr]; b != "" {
+		return b, volumeContext[prefixAttr]
+	}
+	return volumeIDToBucketPrefix(volumeID)
+}
+
+func isReaderOnly(c *csi.VolumeCapability) bool {
+	switch c.GetAccessMode().GetMode() {
+	case csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY,
+		csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY:
+		return true
+	}
+	return false
+}
+
+// bindMount binds src to target, read-only if ro. A ro remount only changes
+// flags on one mount and does not propagate to the host mount namespace, so
+// the ro bind is prepared on a private scratch mount inside this container
+// and then bound to target as a new mount, which does propagate with its
+// flags. src itself is never remounted.
+func bindMount(src, target string, ro bool) error {
+	if !ro {
+		return syscall.Mount(src, target, "", syscall.MS_BIND, "")
+	}
+	tmp, err := os.MkdirTemp("", "csi-s3-ro-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp)
+	if err := syscall.Mount(src, tmp, "", syscall.MS_BIND, ""); err != nil {
+		return fmt.Errorf("bind %s: %w", src, err)
+	}
+	defer syscall.Unmount(tmp, syscall.MNT_DETACH)
+	if err := syscall.Mount("", tmp, "", syscall.MS_PRIVATE, ""); err != nil {
+		return fmt.Errorf("make-private %s: %w", tmp, err)
+	}
+	flags := uintptr(syscall.MS_BIND | syscall.MS_REMOUNT | syscall.MS_RDONLY | syscall.MS_NOSUID | syscall.MS_NODEV)
+	if err := syscall.Mount("", tmp, "", flags, ""); err != nil {
+		return fmt.Errorf("remount ro %s: %w", tmp, err)
+	}
+	if err := syscall.Mount(tmp, target, "", syscall.MS_BIND, ""); err != nil {
+		return fmt.Errorf("bind %s: %w", target, err)
+	}
+	return nil
 }
