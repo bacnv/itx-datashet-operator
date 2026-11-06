@@ -44,6 +44,10 @@ spec:
           effect: NoExecute
           tolerationSeconds: 300
       serviceAccount: csi-s3
+      {{- with .Values.global.dockerRegistrySecret }}
+      imagePullSecrets:
+        - name: {{ . }}
+      {{- end }}
       containers:
         - name: driver-registrar
           image: {{ .Values.global.sidecars.baseRepo }}/{{ .Values.global.sidecars.images.nodeDriverRegistrar.image }}:{{ .Values.global.sidecars.images.nodeDriverRegistrar.tag }}
