@@ -84,8 +84,10 @@ All spec fields are immutable (`bucket`, `endpoint`, `credentialsSecret`,
 
 Secret *contents* can change freely: the operator re-applies them to the
 driver Secret, but the CSI driver reads credentials only when it stages the
-volume, so a running mount keeps the old keys until it is unmounted and
-staged again on that node (for example, recreate the pods).
+volume, so a running mount keeps the old keys until every pod using the
+volume on that node has stopped and it is staged again. A rolling update
+that starts the new pod beside the old one on the same node reuses the old
+mount.
 
 ## Deleting a Dataset
 
