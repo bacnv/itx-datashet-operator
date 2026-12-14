@@ -9,7 +9,8 @@ CSI driver, which mounts the bucket with
 mount the claim like any other volume.
 
 - Namespaced `Dataset` CRD, `ReadOnlyMany` (default) or `ReadWriteMany`
-- Credential rotation: changes to the referenced Secret are re-applied
+- Credential rotation: changes to the referenced Secret are re-applied (in
+  effect from the next mount, see below)
 - Safe delete: a finalizer drains children; running pods are reported first
 - Drop-in replacement for [Datashim](https://github.com/datashim-io/datashim)
   datasets (`hack/migrate-datashim-to-itxom.sh`)
@@ -32,6 +33,12 @@ With that, the chart pulls `ghcr.io/example/itxom-dataset-operator:0.1.0` and
 sidecars default to `registry.k8s.io/sig-storage`. Useful values:
 `global.dockerRegistrySecret` (image pull secret), `storageClass.create` /
 `storageClass.name` (default `k8s-csi-s3`).
+
+The Helm value is only the class the chart creates. Datasets reference a
+StorageClass by name, defaulting to `k8s-csi-s3`: if you rename it, also set
+`spec.storageClassName` on every Dataset and export `STORAGE_CLASS` when
+running the migration script. The class must be provisioned by
+`ru.yandex.s3.csi`.
 
 ## Usage
 
@@ -73,8 +80,12 @@ Bound). Mount it from a pod:
 
 All spec fields are immutable (`bucket`, `endpoint`, `credentialsSecret`,
 `prefix`, `region`, `accessMode`, `storageClassName`, `storage`,
-`mountOptions`) — delete and recreate the Dataset to change them. Secret
-*contents* can change freely; the operator re-applies them.
+`mountOptions`) — delete and recreate the Dataset to change them.
+
+Secret *contents* can change freely: the operator re-applies them to the
+driver Secret, but the CSI driver reads credentials only when it stages the
+volume, so a running mount keeps the old keys until it is unmounted and
+staged again on that node (for example, recreate the pods).
 
 ## Deleting a Dataset
 
@@ -90,12 +101,16 @@ kubectl annotate dataset ml-data itxom.com/force-delete=true
 
 Force-delete removes the finalizer immediately and skips the ordered drain.
 The PVC and driver Secret carry owner references and are garbage-collected;
-the cluster-scoped PV has no owner and is left behind — remove it with:
+the cluster-scoped PV has no owner and is left behind. Remove it with:
 
 ```sh
-kubectl get pv | grep itxom-    # PV is named itxom-<namespace>-<name>-<hash>
+kubectl get pv -l itxom.com/namespace=<ns>,itxom.com/name=ml-data
 kubectl delete pv <pv-name>
 ```
+
+Delete that PV before recreating a Dataset with the same namespace and name:
+PV names are derived from them, and the leftover PV carries the old
+Dataset's UID, so the new Dataset fails with `refusing to adopt foreign PV`.
 
 ## Migrating from Datashim
 
@@ -130,13 +145,16 @@ test/e2e/run.sh
 ```
 
 `make build` produces `bin/manager`; `make manifests` regenerates the CRDs
-and RBAC under `config/`. The Helm chart vendors the CSI driver and GeeseFS;
-their upstream versions and local patches are recorded in
-`third_party/*/UPSTREAM.md`.
+and RBAC under `config/`. The CSI driver and GeeseFS sources live in
+`third_party/` and are compiled into the `itxom-csi-s3` image; the Helm
+chart only carries a modified copy of the driver's chart templates. Upstream
+versions and local patches are recorded in `third_party/*/UPSTREAM.md`.
 
 ## License
 
-This repository is MIT (see `LICENSE`). Vendored code is Apache-2.0, with
-the upstream license kept in tree: `third_party/geesefs/` and
-`third_party/k8s-csi-s3/`. Upstream commits are pinned in each
-`UPSTREAM.md`.
+This repository is MIT (see `LICENSE`). The upstream license is kept in tree
+for the vendored code under `third_party/geesefs/` and
+`third_party/k8s-csi-s3/` (Apache-2.0). Derived from the latter:
+`charts/itxom-dataset-operator/charts/csi-s3-chart/templates/` is a modified
+copy of the k8s-csi-s3 Helm templates, and each file carries a note saying
+so. Upstream commits are pinned in each `UPSTREAM.md`.

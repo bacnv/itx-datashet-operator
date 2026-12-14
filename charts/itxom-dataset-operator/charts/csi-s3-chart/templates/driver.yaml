@@ -1,3 +1,5 @@
+{{/* Modified from yandex-cloud/k8s-csi-s3 deploy/helm/csi-s3/templates/driver.yaml
+   (Apache-2.0, see third_party/k8s-csi-s3/LICENSE): enabled guard. */}}
 {{- if .Values.enabled }}
 apiVersion: storage.k8s.io/v1
 kind: CSIDriver
