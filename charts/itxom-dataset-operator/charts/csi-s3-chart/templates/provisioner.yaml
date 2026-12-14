@@ -93,7 +93,7 @@ spec:
             - name: socket-dir
               mountPath: {{ .Values.global.sidecars.kubeletPath }}/plugins/ru.yandex.s3.csi
         - name: csi-s3
-          image: {{ .Values.global.baseRepo }}/{{ .Values.csis3.image }}:{{ .Values.csis3.tag }}
+          image: {{ with .Values.global.baseRepo }}{{ . }}/{{ end }}{{ .Values.csis3.image }}:{{ .Values.csis3.tag }}
           imagePullPolicy: IfNotPresent
           args:
             - "--endpoint=$(CSI_ENDPOINT)"

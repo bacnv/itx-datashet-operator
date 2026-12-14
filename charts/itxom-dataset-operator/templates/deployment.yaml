@@ -22,7 +22,7 @@ spec:
       {{- end }}
       containers:
         - name: manager
-          image: "{{ .Values.global.baseRepo }}/{{ (index .Values "dataset-operator-chart").datasetoperator.image }}:{{ (index .Values "dataset-operator-chart").datasetoperator.tag }}"
+          image: "{{ with .Values.global.baseRepo }}{{ . }}/{{ end }}{{ (index .Values "dataset-operator-chart").datasetoperator.image }}:{{ (index .Values "dataset-operator-chart").datasetoperator.tag }}"
           args: ["--leader-elect"]
           ports:
             - {containerPort: 8081, name: probes}
