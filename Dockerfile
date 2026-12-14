@@ -16,7 +16,8 @@ RUN CGO_ENABLED=0 GOOS=linux go build -C k8s-csi-s3 -trimpath -ldflags="-s -w" -
 RUN CGO_ENABLED=0 GOOS=linux go build -C geesefs    -trimpath -ldflags="-s -w" -o /out/geesefs  .
 
 FROM alpine:3.24.3@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a AS csi
-RUN apk add --no-cache ca-certificates fuse && rm -rf /var/cache/apk/*
+# ponytail: apk upgrade patches alpine CVEs while the base image pin lags; drop once the alpine pin is bumped to a patched build
+RUN apk upgrade --no-cache && apk add --no-cache ca-certificates fuse && rm -rf /var/cache/apk/*
 COPY --from=csi-build /out/s3driver /usr/bin/s3driver
 COPY --from=csi-build /out/geesefs  /usr/bin/geesefs
 ENTRYPOINT ["/usr/bin/s3driver"]
