@@ -21,7 +21,7 @@ csi-s3-chart:
   enabled: true
   mounter: "geesefs"
   csis3:
-    image: "itxom-csi-s3"              # built from vendored third_party/ source (design §12)
+    image: "itxom-csi-s3"              # built from vendored third_party/ source
     tag: "0.43.7"                      # pinned upstream tag
   affinity: {}
 

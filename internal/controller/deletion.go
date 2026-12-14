@@ -19,8 +19,8 @@ const (
 	requeuePVGone  = 5 * time.Second
 )
 
-// reconcileDelete implements design §6.5: warn while in use (unless forced),
-// then delete the cluster-scoped PV and drop the finalizer. Idempotent —
+// reconcileDelete warns while in use (unless forced),
+// then deletes the cluster-scoped PV and drops the finalizer. Idempotent —
 // safe to resume after operator restarts mid-delete.
 func (r *DatasetReconciler) reconcileDelete(ctx context.Context, ds *v1alpha1.Dataset) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(ds, Finalizer) {
@@ -110,7 +110,7 @@ func (r *DatasetReconciler) reconcileDelete(ctx context.Context, ds *v1alpha1.Da
 	}
 
 	// force-delete bypasses the drain entirely and removes the finalizer
-	// immediately (design §6.5 escape hatch).
+	// immediately (escape hatch).
 	if forced {
 		controllerutil.RemoveFinalizer(ds, Finalizer)
 		if err := r.Update(ctx, ds); err != nil {
@@ -124,7 +124,7 @@ func (r *DatasetReconciler) reconcileDelete(ctx context.Context, ds *v1alpha1.Da
 		return ctrl.Result{}, nil
 	}
 
-	// Ordered drain (design §6.5): PVC → PV → Secret, each waited to NotFound
+	// Ordered drain: PVC → PV → Secret, each waited to NotFound
 	// before the next child is touched, so a same-name recreate never races a
 	// terminating child. Foreign children fall through to their real owner.
 

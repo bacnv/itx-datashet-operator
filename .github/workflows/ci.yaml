@@ -3,7 +3,7 @@ on:
   push: {branches: [main]}
   pull_request: {}
   schedule:
-    - cron: "0 2 * * 1"   # weekly rescan (design §12) + e2e
+    - cron: "0 2 * * 1"   # weekly rescan + e2e
   workflow_dispatch: {}
 
 jobs:

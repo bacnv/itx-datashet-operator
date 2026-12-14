@@ -55,7 +55,7 @@ func (r *DatasetReconciler) mapPodToDatasets(ctx context.Context, obj client.Obj
 }
 
 // mapSecretToDatasets re-reconciles Datasets referencing a changed user secret
-// (credential rotation, design §6.2).
+// (credential rotation).
 func (r *DatasetReconciler) mapSecretToDatasets(ctx context.Context, obj client.Object) []reconcile.Request {
 	var dsList v1alpha1.DatasetList
 	if err := r.List(ctx, &dsList, client.InNamespace(obj.GetNamespace())); err != nil {

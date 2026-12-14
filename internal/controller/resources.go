@@ -73,7 +73,7 @@ func mountOptions(d *v1alpha1.Dataset) string {
 }
 
 // BuildDriverSecret derives the yandex-driver-shaped Secret: credentials from
-// the user secret, endpoint/region from the Dataset spec (design §6.2).
+// the user secret, endpoint/region from the Dataset spec.
 func BuildDriverSecret(d *v1alpha1.Dataset, creds *corev1.Secret) *corev1.Secret {
 	return &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{

@@ -134,7 +134,6 @@ func TestSecretMissingKeysFailed(t *testing.T) {
 }
 
 // T5b: PVC name already taken by another owner (e.g. Datashim) → Failed, untouched.
-// Verified under Task 6 of the rev 10 plan.
 func TestForeignPVCRefused(t *testing.T) {
 	ns := createNS(t)
 	createCreds(t, ns)
@@ -170,7 +169,7 @@ func TestForeignPVCRefused(t *testing.T) {
 
 // A PVC carrying this Dataset's itxom.com/dataset-uid annotation but a
 // missing/stale ownerRef must be recovered (ownerRef + labels re-applied),
-// not refused — design §6.1 ownership is by annotation, not ownerRef.
+// not refused — ownership is by annotation, not ownerRef.
 func TestPVCMatchingAnnotationMissingOwnerRefRecovered(t *testing.T) {
 	ns := createNS(t)
 	createCreds(t, ns)
@@ -270,7 +269,6 @@ func TestPVCOwnerRefButMismatchedAnnotationRefused(t *testing.T) {
 // finalizer, and no kube-controller-manager removes it, so a deleted PVC
 // stays Terminating until we strip the finalizer manually — exactly the
 // window we need to test.
-// Verified under Task 6 of the rev 10 plan.
 func TestRecreateSameNameWaitsForTerminatingPVC(t *testing.T) {
 	ns := createNS(t)
 	createCreds(t, ns)
@@ -279,7 +277,7 @@ func TestRecreateSameNameWaitsForTerminatingPVC(t *testing.T) {
 	reconcileOnce(t, r, ns, "re")
 	pvName := PVName(getDS(t, ns, "re"))
 
-	// Delete the Dataset and drive the full ordered drain (design §6.5) to
+	// Delete the Dataset and drive the full ordered drain to
 	// completion: PVC gone → PV gone → driver Secret gone → finalizer removed.
 	// This leaves the namespace clean so the recreate path sees no foreign
 	// children. We then plant a TERMINATING PVC (the same-name recreate
@@ -388,7 +386,6 @@ func makeRunningPod(t *testing.T, ns, name, claim string) {
 	}
 }
 
-// Verified under Task 7 of the rev 10 plan.
 // T5c: usedBy/usedByCount reflect Running pods mounting the PVC.
 func TestUsedByTracking(t *testing.T) {
 	ns := createNS(t)
@@ -409,7 +406,6 @@ func TestUsedByTracking(t *testing.T) {
 	}
 }
 
-// Verified under Task 8 of the rev 10 plan.
 // T3: delete not-in-use Dataset → PV deleted, finalizer removed, CR gone.
 func TestDeleteNotInUse(t *testing.T) {
 	ns := createNS(t)
@@ -422,7 +418,7 @@ func TestDeleteNotInUse(t *testing.T) {
 	if err := k8sClient.Delete(ctx, getDS(t, ns, "gone")); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
-	// Ordered drain (design §6.5): first deletion reconcile deletes ONLY the
+	// Ordered drain: first deletion reconcile deletes ONLY the
 	// PVC; the PV must not be touched until the PVC is gone.
 	reconcileOnce(t, r, ns, "gone")
 
@@ -476,7 +472,6 @@ func TestDeleteNotInUse(t *testing.T) {
 	}
 }
 
-// Verified under Task 8 of the rev 10 plan.
 // T3b: delete in-use Dataset → Terminating, Warning event, waits.
 func TestDeleteInUseWarns(t *testing.T) {
 	ns := createNS(t)
@@ -512,7 +507,6 @@ func TestDeleteInUseWarns(t *testing.T) {
 	}
 }
 
-// Verified under Task 8 of the rev 10 plan.
 // T3c: force-delete annotation bypasses the in-use wait.
 func TestForceDelete(t *testing.T) {
 	ns := createNS(t)
@@ -539,7 +533,6 @@ func TestForceDelete(t *testing.T) {
 }
 
 // T4: bucket/prefix/endpoint/credentialsSecret/region updates are rejected by the API server (CEL).
-// Verified under Task 9 of the rev 10 plan.
 func TestImmutableFieldsRejected(t *testing.T) {
 	ns := createNS(t)
 	createCreds(t, ns)
@@ -886,7 +879,7 @@ func TestDeleteWaitsForPVCAndPVGoneThenRecreate(t *testing.T) {
 	}
 
 	// First drain step: only the PVC is deleted; PV must NOT be touched yet
-	// (ordered drain, design §6.5).
+	// (ordered drain).
 	reconcileOnce(t, r, ns, "recreate")
 	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "recreate"}, &v1alpha1.Dataset{}); err != nil {
 		t.Fatalf("Dataset removed before PVC+PV gone: %v", err)

@@ -196,13 +196,13 @@ func (r *DatasetReconciler) ensurePVC(ctx context.Context, ds *v1alpha1.Dataset)
 		return nil, "", err
 	}
 	// Terminating check FIRST: a same-name PVC left by a deleted Dataset has a
-	// stale owner UID and must be waited out, not refused (design §6.3, fixes
+	// stale owner UID and must be waited out, not refused (fixes
 	// Datashim same-name-recreate pain).
 	if pvc.DeletionTimestamp != nil {
 		return &ctrl.Result{RequeueAfter: requeueTerminating}, "", nil
 	}
 	// Ownership is determined by the itxom.com/dataset-uid annotation stamped
-	// at create time (design §6.1), matching ensurePV/ensureDriverSecret. A
+	// at create time, matching ensurePV/ensureDriverSecret. A
 	// PVC whose annotation matches this Dataset is owned — re-apply labels and
 	// ownerRef to recover a partial write or a stale ownerRef after a restore.
 	// A PVC with a mismatched/missing annotation is foreign and must never be
